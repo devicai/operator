@@ -16,6 +16,10 @@ export enum SandboxStatus {
 
 @Schema({ timestamps: true, collection: 'sandboxes' })
 export class Sandbox {
+  @ApiProperty({ default: false })
+  @Prop({ default: false })
+  browserEnabled?: boolean;
+
   @ApiProperty()
   @Prop({ required: true, unique: true, index: true })
   sandboxId: string;

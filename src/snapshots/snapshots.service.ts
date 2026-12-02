@@ -455,6 +455,7 @@ export class SnapshotsService implements OnModuleInit {
         description: dto.description || '',
         status: SnapshotStatus.CREATING,
         image: sandboxDoc.image,
+        browserEnabled: !!sandboxDoc.browserEnabled,
         workdir: sandboxDoc.workdir,
         scope: captureScope,
         compression: codec,
@@ -800,7 +801,16 @@ export class SnapshotsService implements OnModuleInit {
     const containerName = `sandbox-${sandboxId}`;
     const ttlSeconds = dto.ttlSeconds ?? defaults.defaultTtlSeconds;
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
-    const restoreMemoryMib = dto.memoryMib ?? snapshot.memoryMib;
+    if (
+      snapshot.browserEnabled &&
+      (this.config.runtime.type !== 'docker' ||
+        snapshot.image !== this.config.browser?.image)
+    ) {
+      throw new BadRequestException('ISOLATED_BROWSER_IMAGE_REQUIRED');
+    }
+    const restoreMemoryMib = snapshot.browserEnabled
+      ? Math.max(dto.memoryMib ?? snapshot.memoryMib, 512)
+      : (dto.memoryMib ?? snapshot.memoryMib);
 
     if (!options.skipMemoryCheck) {
       await this.resourceUsage.assertMemoryAvailable(restoreMemoryMib);
@@ -835,10 +845,11 @@ export class SnapshotsService implements OnModuleInit {
         name: containerName,
         status: SandboxStatus.CREATING,
         image: snapshot.image,
+        browserEnabled: !!snapshot.browserEnabled,
         workdir: snapshot.workdir,
         currentCwd: snapshot.metadata?.currentCwd ?? snapshot.workdir,
         cpus: dto.cpus ?? snapshot.cpus,
-        memoryMib: dto.memoryMib ?? snapshot.memoryMib,
+        memoryMib: restoreMemoryMib,
         envVars: snapshot.envVars ?? {},
         ports,
         exposedHttpPort,
@@ -896,13 +907,18 @@ export class SnapshotsService implements OnModuleInit {
               'Another restore, save or deletion acquired this snapshot. Retry.',
           });
       }
-      const fromImage = await this.imageService.isUsable(snapshot);
+      // The browser executable and OS identities always come from the trusted
+      // base. Restore snapshot writes through the unprivileged terminal user.
+      const fromImage =
+        !snapshot.browserEnabled &&
+        (await this.imageService.isUsable(snapshot));
       const sandbox = await this.runtime.create({
         name: containerName,
         image: fromImage ? snapshot.imageRef! : snapshot.image,
+        browserEnabled: !!snapshot.browserEnabled,
         workdir: snapshot.workdir,
         cpus: dto.cpus ?? snapshot.cpus,
-        memoryMib: dto.memoryMib ?? snapshot.memoryMib,
+        memoryMib: restoreMemoryMib,
         env: snapshot.envVars ?? {},
         ports,
         networkPolicy: 'allow-all',

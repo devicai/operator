@@ -639,6 +639,20 @@ For a real local stop/TTL/restore smoke with commit-based saving, see
 | PATCH | `/api/v1/sandbox-profiles/:id` | Update profile |
 | DELETE | `/api/v1/sandbox-profiles/:id` | Delete profile |
 
+### Optional browser in a Docker sandbox
+
+Build the image from the `browser/` directory, add its repository to the Docker image allowlist and set `browser.image` in Operator configuration. The example configuration reads `OPERATOR_WORKSPACE_BROWSER_IMAGE`. Use a trusted, immutable image reference for hosts managing authenticated sessions.
+
+```sh
+docker build -t operator-workspace-browser:v1 browser
+```
+
+Pass `{"browserEnabled":true}` to `POST /api/v1/sandboxes` or to the MCP tool `create_sandbox`. The default is false. In the console, select **Enable browser navigation** in **New Sandbox**. The sandbox list shows enabled rows and supports filtering, also available via `GET /api/v1/sandboxes?browserEnabled=true`. Snapshots inherit the source capability. Restoring a protected snapshot requires its trusted base image.
+
+Chromium starts on the first `browser` open. The browser and shell run as separate unprivileged Linux users in one container with a minimum 512 MiB memory limit. The `browser` and `run_command` MCP tools share `/workspace`. To upload, observe a file input, then call `browser` with `{"op":"upload","args":{"ref":1,"path":"report.pdf"}}`. Downloads appear in `/workspace` with a unique prefix. Each tool session has its own browser profile and private control socket in tmpfs.
+
+Applications can integrate human sign-in through the host-only `POST /api/v1/sandboxes/:id/browser/control` endpoint. Set the same high-entropy `OPERATOR_BROWSER_CONTROL_KEY` on Operator and the trusted application backend and pass it in the `x-operator-browser-control` header alongside normal Operator authentication. Keep this credential outside the container and browser frontend. During manual control the ordinary browser tool is paused. The application can seal cookies for an authorized HTTPS origin, store their ciphertext, and restore them into another protected browser. A disk snapshot preserves workspace files and excludes the private profile. Chromium runs headless with its internal sandbox disabled, so the two OS users protect against terminal access and share the container kernel.
+
 ### MCP Server
 
 The MCP server is available at `POST /api/v1/mcp` (Streamable HTTP).

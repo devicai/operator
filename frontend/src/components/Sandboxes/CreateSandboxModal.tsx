@@ -13,6 +13,7 @@ interface Props {
 
 const CreateSandboxModal: React.FC<Props> = ({ open, onCancel }) => {
   const [form] = Form.useForm();
+  const browserEnabled = Form.useWatch('browserEnabled', form);
   const createSandbox = useCreateSandbox();
   const restoreSnapshot = useRestoreSnapshot();
   const { data: profilesData } = useSandboxProfiles();
@@ -97,9 +98,24 @@ const CreateSandboxModal: React.FC<Props> = ({ open, onCancel }) => {
             <Form.Item name="bindingId" label="Binding ID">
               <Input placeholder="Optional external binding identifier" />
             </Form.Item>
+            <Form.Item name="browserEnabled" valuePropName="checked">
+              <Checkbox
+                onChange={(event) => {
+                  if (event.target.checked)
+                    form.setFieldValue('image', undefined);
+                }}
+              >
+                Enable browser navigation
+              </Checkbox>
+            </Form.Item>
             <Form.Item name="image" label="Image">
               <Select
-                placeholder="Default from profile or node:24"
+                disabled={browserEnabled}
+                placeholder={
+                  browserEnabled
+                    ? 'Protected Chromium image'
+                    : 'Default from profile or node:24'
+                }
                 allowClear
                 options={[
                   { label: 'node:24', value: 'node:24' },

@@ -1,3 +1,7 @@
+import type {
+  BrowserControlRequest,
+  BrowserRequest,
+} from '../sandboxes/browser-request';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import Docker from 'dockerode';
@@ -286,7 +290,15 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       securityOpt.push(`apparmor=${apparmor}`);
     }
 
-    const runAsUser = this.hardening.runAsUser?.trim();
+    const isolatedBrowser =
+      cfg.browserEnabled === true &&
+      !!this.config.browser?.image &&
+      cfg.image === this.config.browser.image;
+    if (isolatedBrowser && !securityOpt.includes('no-new-privileges:true'))
+      securityOpt.push('no-new-privileges:true');
+    const runAsUser = isolatedBrowser
+      ? '1000:18080'
+      : this.hardening.runAsUser?.trim();
 
     const container = await this.docker.createContainer({
       name: cfg.name,
@@ -303,13 +315,21 @@ export class DockerRuntimeProvider implements RuntimeProvider {
         NanoCpus: cfg.cpus * 1_000_000_000,
         NetworkMode: networkMode,
         PortBindings: portBindings,
-        CapDrop: this.hardening.dropAllCaps ? ['ALL'] : undefined,
+        CapDrop:
+          isolatedBrowser || this.hardening.dropAllCaps ? ['ALL'] : undefined,
+        ...(isolatedBrowser && {
+          Tmpfs: {
+            '/run/devic-browser':
+              'rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=18081,gid=18080',
+          },
+        }),
         ReadonlyRootfs: this.hardening.readOnlyRootfs,
         SecurityOpt: securityOpt.length ? securityOpt : undefined,
         PidsLimit: this.hardening.pidsLimit,
         AutoRemove: false,
       },
       Labels: {
+        ...(isolatedBrowser && { 'devic-sandbox.browser': 'isolated-v1' }),
         'devic-sandbox.managed': 'true',
         'devic-sandbox.name': cfg.name,
         ...(cfg.baselineImage
@@ -1047,6 +1067,26 @@ class DockerSandbox implements RuntimeSandbox {
     if (s) await s.close();
   }
 
+  async browser(request: BrowserRequest | BrowserControlRequest) {
+    const details = await this.container.inspect();
+    if (
+      details.Config.Labels?.['devic-sandbox.browser'] !== 'isolated-v1' ||
+      details.Config.User !== '1000:18080' ||
+      !details.HostConfig.Tmpfs?.['/run/devic-browser']
+    )
+      throw new Error('ISOLATED_BROWSER_IMAGE_REQUIRED');
+    // No executable, environment, filesystem path or UID comes from the caller.
+    const cleanEnv = (details.Config.Env || []).map(
+      (pair) => pair.split('=', 1)[0] + '=',
+    );
+    const result = await this.execRaw('', {
+      browserEnv: cleanEnv,
+      input: Buffer.from(JSON.stringify(request)),
+    });
+    if (result.code !== 0) throw new Error('BROWSER_NOT_AVAILABLE');
+    return JSON.parse(result.stdout.toString('utf8'));
+  }
+
   async exec(command: string): Promise<ExecResult> {
     const { code, stdout, stderr } = await this.execRaw(command);
     return {
@@ -1069,11 +1109,25 @@ class DockerSandbox implements RuntimeSandbox {
    */
   private async execRaw(
     command: string,
-    opts: { input?: Buffer } = {},
+    opts: { input?: Buffer; browserEnv?: string[] } = {},
   ): Promise<{ code: number; stdout: Buffer; stderr: Buffer }> {
     const withStdin = opts.input !== undefined;
     const exec = await this.container.exec({
-      Cmd: ['/bin/sh', '-c', command],
+      ...(opts.browserEnv
+        ? {
+            Env: opts.browserEnv,
+            User: '18081:18080',
+            WorkingDir: '/opt/devic-browser',
+            Cmd: [
+              '/usr/bin/env',
+              '-i',
+              'PATH=/usr/local/bin:/usr/bin:/bin',
+              'HOME=/run/devic-browser',
+              '/usr/local/bin/node',
+              '/opt/devic-browser/client.cjs',
+            ],
+          }
+        : { Cmd: ['/bin/sh', '-c', command] }),
       AttachStdin: withStdin,
       AttachStdout: true,
       AttachStderr: true,

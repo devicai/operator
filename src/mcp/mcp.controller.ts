@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import {
   Controller,
   Post,
@@ -173,6 +174,7 @@ export class McpController implements OnModuleInit {
         {
           profileId: z.string().optional().describe('Sandbox profile ID'),
           bindingId: z.string().optional().describe('External binding ID — reuses or creates a sandbox keyed by this id'),
+          browserEnabled: z.boolean().optional().describe('Prepare isolated browser navigation in this sandbox. Default false.'),
           image: z.string().optional().describe('Docker image'),
           ttlSeconds: z.number().optional().describe('TTL in seconds'),
           autoExtend: z
@@ -189,18 +191,31 @@ export class McpController implements OnModuleInit {
               'Override hot pool resolution: true forces an attempt (falls back to fresh create), false skips it. Defaults to true unless image/profileId would diverge from the pool snapshot.',
             ),
         } as any,
-        async ({ profileId, bindingId, image, ttlSeconds, autoExtend, force, useHotPool }: any) => {
+        async ({
+          profileId,
+          bindingId,
+          image,
+          ttlSeconds,
+          autoExtend,
+          force,
+          useHotPool,
+          browserEnabled,
+        }: any) => {
           try {
             const scope = {};
             let sandbox;
 
             const noOverrides =
-              !bindingId && !image && !ttlSeconds && !profileId && !autoExtend;
+              !bindingId &&
+              !image &&
+              !ttlSeconds &&
+              !profileId &&
+              !autoExtend;
             if (!force && noOverrides && session.sandboxId) {
               const existing = await this.sandboxesService
                 .findById(session.sandboxId, scope)
                 .catch(() => null);
-              if (existing && existing.status === SandboxStatus.RUNNING) {
+              if (existing && existing.status === SandboxStatus.RUNNING && (browserEnabled === undefined || browserEnabled === !!existing.browserEnabled)) {
                 this.logger.debug(
                   `[mcp:create_sandbox] returning session-bound sandbox ${existing.sandboxId}`,
                 );
@@ -209,6 +224,7 @@ export class McpController implements OnModuleInit {
                     sandboxId: existing.sandboxId,
                     status: existing.status,
                     image: existing.image,
+                    browserEnabled: !!existing.browserEnabled,
                     workdir: existing.workdir,
                     ttlSeconds: existing.ttlSeconds,
                     expiresAt: existing.expiresAt,
@@ -233,7 +249,7 @@ export class McpController implements OnModuleInit {
                 bindingId,
                 effectiveProfileId,
                 scope,
-                { autoExtend },
+                { autoExtend, browserEnabled },
               );
             } else {
               sandbox = await this.sandboxesService.create(
@@ -242,6 +258,7 @@ export class McpController implements OnModuleInit {
                   image,
                   ttlSeconds,
                   autoExtend,
+                  browserEnabled,
                   bindingId: session.bindingId ?? undefined,
                   useHotPool: wantsHotPool,
                 },
@@ -261,6 +278,7 @@ export class McpController implements OnModuleInit {
                 ttlSeconds: sandbox.ttlSeconds,
                 expiresAt: sandbox.expiresAt,
                 autoExtend: sandbox.autoExtend ?? false,
+                browserEnabled: !!sandbox.browserEnabled,
                 publicUrl: sandbox.publicUrl,
                 reused: false,
                 fromHotPool: fromHot,
@@ -276,6 +294,75 @@ export class McpController implements OnModuleInit {
     const SANDBOX_ID_DESC =
       'Optional explicit sandbox id. When provided overrides the session-bound sandbox for this single call.';
 
+    if (
+      this.config.browser?.image &&
+      this.canUseTool(resolved, 'browser', true)
+    ) {
+      const sessionId = randomBytes(12).toString('hex');
+      server.tool(
+        'browser',
+        'Use Chromium after create_sandbox with browserEnabled=true. open accepts an optional url, navigate needs url, observe lists element refs, and frame returns an image. element takes ref. action takes type (click, type, press, scroll or wait) plus ref, x/y, text, key, direction/amount or ms. upload takes a file-input ref and a path relative to /workspace. Downloads appear in /workspace. close releases Chromium.',
+        {
+          op: z.enum([
+            'open',
+            'navigate',
+            'observe',
+            'frame',
+            'element',
+            'upload',
+            'action',
+            'close',
+          ]),
+          args: z.record(z.unknown()).optional(),
+        } as any,
+        async ({
+          op,
+          args,
+        }: {
+          op: string;
+          args?: Record<string, unknown>;
+        }) => {
+          try {
+            const id =
+              session.sandboxId ??
+              (session.bindingId &&
+                (
+                  await this.sandboxesService.findByBinding(
+                    session.bindingId,
+                    {},
+                  )
+                )?.sandboxId);
+            if (!id)
+              return errorResult(
+                'Create a sandbox with browserEnabled=true first.',
+              );
+            const result = await this.sandboxesService.browser(
+              id,
+              { session: sessionId, op, args: args || {} },
+              {},
+            );
+            if (result.error) return errorResult(result.error);
+            const { screenshot, ...page } = result;
+            return {
+              content: [
+                { type: 'text' as const, text: JSON.stringify(page) },
+                ...(screenshot
+                  ? [
+                      {
+                        type: 'image' as const,
+                        mimeType: 'image/jpeg',
+                        data: screenshot,
+                      },
+                    ]
+                  : []),
+              ],
+            };
+          } catch {
+            return errorResult('Browser operation unavailable');
+          }
+        },
+      );
+    }
     if (this.canUseTool(resolved, 'run_command', true)) {
       server.tool(
         'run_command',

@@ -9,6 +9,7 @@ export function useSandboxes(params?: {
   snapshotId?: string;
   fromHotPool?: boolean;
   hotReserved?: boolean;
+  browserEnabled?: boolean;
   limit?: number;
   offset?: number;
 }) {

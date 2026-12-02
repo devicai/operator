@@ -1,0 +1,435 @@
+// Run against a local Docker daemon and a local MongoDB and Redis. The fixture
+// has no external accounts. All HTTP and MCP assertions use this run's sandbox.
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const https = require('node:https');
+const { execFileSync } = require('node:child_process');
+const { createPublicKey, createHash } = require('node:crypto');
+const { randomUUID, randomBytes } = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
+const { NestFactory } = require('@nestjs/core');
+const { getConnectionToken } = require('@nestjs/mongoose');
+const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+const {
+  StreamableHTTPClientTransport,
+} = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
+const { parse, stringify } = JSON;
+const repo = path.resolve(__dirname, '../..');
+async function test() {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'operator-browser-'));
+  const cookie = randomBytes(24).toString('hex'),
+    image =
+      process.env.QA_BROWSER_IMAGE || 'devic-workspace-browser:two-users-qa';
+  const db = 'browser_qa_' + randomUUID().replaceAll('-', '');
+  let accepted = false,
+    downloaded = false,
+    app,
+    client,
+    sandboxId,
+    plainId,
+    restoredId,
+    snapshotId,
+    origin;
+  const cert = path.join(temp, 'cert.pem'),
+    priv = path.join(temp, 'key.pem');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=host.docker.internal',
+      '-keyout',
+      priv,
+      '-out',
+      cert,
+    ],
+    { stdio: 'ignore' },
+  );
+  const pem = await fs.readFile(cert);
+  const spki = createHash('sha256')
+    .update(createPublicKey(pem).export({ format: 'der', type: 'spki' }))
+    .digest('base64');
+  const fixtureImage = 'devic-browser-tls-qa:' + randomUUID();
+  await fs.writeFile(
+    path.join(temp, 'wrapper'),
+    '#!/bin/sh\nexec /usr/bin/chromium-fixture --ignore-certificate-errors-spki-list=' +
+      spki +
+      ' "$@"\n',
+  );
+  await fs.writeFile(
+    path.join(temp, 'Dockerfile'),
+    [
+      'FROM ' + image,
+      'USER root',
+      'RUN mv /usr/bin/chromium-headless-shell /usr/bin/chromium-fixture',
+      'COPY --chmod=755 wrapper /usr/bin/chromium-headless-shell',
+      'USER 1000:18080',
+    ].join('\n'),
+  );
+  await fs.writeFile(
+    path.join(temp, '.dockerignore'),
+    '*\n!Dockerfile\n!wrapper\n',
+  );
+  execFileSync('docker', ['build', '-t', fixtureImage, temp], {
+    stdio: 'ignore',
+  });
+  const site = https.createServer(
+    { cert: pem, key: await fs.readFile(priv) },
+    async (req, res) => {
+      const auth = req.headers.cookie === 'qa=' + cookie;
+      if (req.url === '/status') {
+        res.setHeader('Content-Type', 'text/html');
+        res.end(auth ? '<title>Signed in</title>' : '<title>Guest</title>');
+        return;
+      }
+      if (req.url === '/' || req.url === '/start') {
+        res.setHeader(
+          'Set-Cookie',
+          'qa=' + cookie + '; HttpOnly; SameSite=Lax; Path=/',
+        );
+        res.setHeader('Content-Type', 'text/html');
+        res.end(
+          '<title>Document exchange</title><form method="post" action="/receive" enctype="multipart/form-data"><input type="file" name="document"><button>Submit</button></form>',
+        );
+        return;
+      }
+      if (!auth) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      if (req.url === '/receive') {
+        const parts = [];
+        for await (const part of req) parts.push(part);
+        accepted = Buffer.concat(parts).includes(
+          Buffer.from('document-from-terminal'),
+        );
+        res.setHeader('Content-Type', 'text/html');
+        res.end(
+          '<title>Uploaded</title><a href="/download">Download processed document</a>',
+        );
+        return;
+      }
+      if (req.url === '/download' && accepted) {
+        downloaded = true;
+        res.setHeader(
+          'Content-Disposition',
+          'attachment; filename="result.txt"',
+        );
+        res.end('processed document-from-terminal');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+  );
+  try {
+    await new Promise((resolve) => site.listen(0, resolve));
+    const fixture =
+      'https://host.docker.internal:' + site.address().port + '/start';
+    await fs.writeFile(
+      path.join(temp, 'config.yml'),
+      stringify({
+        server: { basePath: '/api/v1' },
+        database: {
+          provider: 'mongodb',
+          uri: 'mongodb://127.0.0.1:27017/' + db,
+        },
+        redis: { url: 'redis://127.0.0.1:6379/13' },
+        runtime: {
+          type: 'docker',
+          docker: {
+            socketPath:
+              process.env.DOCKER_SOCKET ||
+              path.join(os.homedir(), '.docker/run/docker.sock'),
+            runtime: 'runc',
+            network: 'bridge',
+            images: { allowlist: [fixtureImage.split(':')[0]] },
+          },
+        },
+        browser: { image: fixtureImage },
+        defaults: {
+          defaultImage: fixtureImage,
+          defaultMemoryMib: 512,
+          defaultCpus: 1,
+          defaultTtlSeconds: 300,
+          maxTtlSeconds: 600,
+          ttlCheckIntervalMs: 30000,
+          commandTimeoutMs: 30000,
+        },
+        maintenance: {
+          containerSweepIntervalMs: 86400000,
+          containerSweepGraceMs: 86400000,
+          networkSweepGraceMs: 86400000,
+        },
+        mcp: { enabled: true },
+        auth: { enabled: false },
+        extensions: { properties: [] },
+        logging: { level: 'error' },
+      }),
+    );
+    process.chdir(temp);
+    process.env.OPERATOR_BROWSER_CONTROL_KEY = randomBytes(32).toString('hex');
+    app = await NestFactory.create(
+      require(path.join(repo, 'dist/app.module')).AppModule,
+      { logger: ['error'], abortOnError: false },
+    );
+    app.useWebSocketAdapter(
+      new (require('@nestjs/platform-ws').WsAdapter)(app),
+    );
+    app.setGlobalPrefix('api/v1');
+    await app.listen(0, '127.0.0.1');
+    origin = await app.getUrl();
+    client = new Client({ name: 'browser-acceptance-test', version: '1' });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(origin + '/api/v1/mcp')),
+    );
+    const list = await client.listTools();
+    assert(
+      list.tools.some((t) => t.name === 'run_command') &&
+        list.tools.some((t) => t.name === 'browser'),
+    );
+    const call = async (name, args) => {
+      const result = await client.callTool({ name, arguments: args });
+      assert(!result.isError, result.content[0]?.text);
+      assert(
+        !stringify(result).includes(cookie),
+        'fixture cookie in MCP result',
+      );
+      return parse(result.content.find((c) => c.type === 'text').text);
+    };
+    const made = await call('create_sandbox', {
+      browserEnabled: true,
+      useHotPool: true,
+    });
+    sandboxId = made.sandboxId;
+    assert(sandboxId);
+    assert.equal(made.browserEnabled, true);
+    const retry = await call('create_sandbox', { browserEnabled: true });
+    assert.equal(retry.sandboxId, sandboxId);
+    assert.equal(retry.reused, true);
+    const listResponse = await fetch(origin + '/api/v1/sandboxes');
+    assert(
+      (await listResponse.json()).data.some(
+        (s) => s.sandboxId === sandboxId && s.browserEnabled === true,
+      ),
+    );
+    const command = async (command) => await call('run_command', { command });
+    const original = await command(
+      'id -u && printf document-from-terminal > /workspace/source.txt',
+    );
+    assert.equal(original.stdout.trim(), '1000');
+    const before = await command('ps -eo comm | sort -u');
+    assert(!before.stdout.includes('chromium'));
+    const direct = async (route, body) => {
+      const r = await fetch(origin + '/api/v1/' + route, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: stringify(body),
+      });
+      assert(r.ok, 'request failed: ' + route + ' ' + r.status);
+      return r.json();
+    };
+    const plain = await direct('sandboxes', {
+      image: fixtureImage,
+      ttlSeconds: 120,
+    });
+    plainId = plain.sandboxId;
+    assert.equal(plain.browserEnabled, false);
+    for (const enabled of [true, false]) {
+      const res = await fetch(
+        origin + '/api/v1/sandboxes?browserEnabled=' + enabled,
+      );
+      assert.deepEqual(
+        (await res.json()).data.map((s) => s.sandboxId),
+        [enabled ? sandboxId : plainId],
+      );
+    }
+    const denied = await fetch(
+      origin + '/api/v1/sandboxes/' + plainId + '/browser',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: stringify({ session: '0'.repeat(24), op: 'frame' }),
+      },
+    );
+    assert.equal(denied.status, 400);
+    const page = await call('browser', { op: 'open', args: { url: fixture } });
+    assert.equal(page.title, 'Document exchange');
+    const file = page.elements.find((e) => e.type === 'file');
+    assert(file);
+    await call('browser', {
+      op: 'upload',
+      args: { ref: file.ref, path: 'source.txt' },
+    });
+    await call('browser', {
+      op: 'action',
+      args: {
+        type: 'click',
+        ref: page.elements.find((e) => e.tag === 'button').ref,
+        waitForNetwork: true,
+      },
+    });
+    assert(accepted, 'the site accepted the upload using its HttpOnly cookie');
+    const after = await call('browser', { op: 'observe' });
+    assert.equal(after.title, 'Uploaded');
+    await call('browser', {
+      op: 'action',
+      args: {
+        type: 'click',
+        ref: after.elements.find((e) => e.tag === 'a').ref,
+      },
+    });
+    assert(downloaded);
+    let output = '';
+    for (let i = 0; i < 20; i++) {
+      output = (
+        await command(
+          "cat /workspace/*-result.txt 2>/dev/null | tr '[:lower:]' '[:upper:]'",
+        )
+      ).stdout.trim();
+      if (output) break;
+      await delay(200);
+    }
+    assert.equal(output, 'PROCESSED DOCUMENT-FROM-TERMINAL');
+    const permissions = await command(
+      'test ! -x /run/devic-browser && test ! -w /opt/devic-browser/server.cjs && test ! -w /opt/devic-browser/client.cjs && cat /proc/self/status | sed -n "/^CapEff:/p;/^NoNewPrivs:/p"',
+    );
+    assert.match(permissions.stdout, /CapEff:\s+0+\b/);
+    assert.match(permissions.stdout, /NoNewPrivs:\s+1/);
+    const bad = await client.callTool({
+      name: 'browser',
+      arguments: { op: 'cookies' },
+    });
+    assert(bad.isError);
+    const sid = 'a'.repeat(24),
+      owner = 'b'.repeat(64),
+      vaultKey = randomBytes(32).toString('base64');
+    const privCall = async (box, session, op, args) => {
+      const r = await fetch(
+        origin + '/api/v1/sandboxes/' + box + '/browser/control',
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-operator-browser-control':
+              process.env.OPERATOR_BROWSER_CONTROL_KEY,
+          },
+          body: stringify({ session, op, args }),
+        },
+      );
+      assert(r.ok, 'private route ' + op + ' ' + r.status);
+      const data = await r.json();
+      assert(!data.error, 'private operation ' + op);
+      return data;
+    };
+    await direct('sandboxes/' + sandboxId + '/browser', {
+      session: sid,
+      op: 'open',
+    });
+    await privCall(sandboxId, sid, 'take_control', {
+      owner,
+      origin: new URL(fixture).origin,
+    });
+    const publicFrame = await direct('sandboxes/' + sandboxId + '/browser', {
+      session: sid,
+      op: 'frame',
+    });
+    assert.equal(publicFrame.error, 'BROWSER_UNDER_MANUAL_CONTROL');
+    const save = await privCall(sandboxId, sid, 'seal_site', {
+      owner,
+      key: vaultKey,
+    });
+    assert.equal(save.records.length, 1);
+    assert.equal(save.records[0].name, 'qa');
+    assert(!stringify(save).includes(cookie));
+    assert(!('value' in save.records[0]));
+    await privCall(sandboxId, sid, 'release', { owner });
+    const snap = await direct('snapshots', {
+      sandboxId,
+      scope: 'full',
+      name: 'browser-qa',
+    });
+    snapshotId = snap.snapshotId;
+    const restored = await direct('snapshots/' + snapshotId + '/restore', {
+      linked: false,
+    });
+    restoredId = restored.sandboxId;
+    assert.equal(restored.browserEnabled, true);
+    const afterRestore = await direct('sandboxes/' + restoredId + '/command', {
+      command: 'cat /workspace/source.txt; test ! -x /run/devic-browser',
+    });
+    assert.match(afterRestore.stdout, /document-from-terminal/);
+    const restoredBrowser = await direct(
+      'sandboxes/' + restoredId + '/browser',
+      {
+        session: '1'.repeat(24),
+        op: 'open',
+        args: { url: fixture.replace('/start', '/status') },
+      },
+    );
+    assert.equal(restoredBrowser.title, 'Guest');
+    await privCall(restoredId, '1'.repeat(24), 'restore_profile', {
+      key: vaultKey,
+      records: save.records,
+    });
+    const signed = await direct('sandboxes/' + restoredId + '/browser', {
+      session: '1'.repeat(24),
+      op: 'navigate',
+      args: { url: fixture.replace('/start', '/status') },
+    });
+    assert.equal(signed.title, 'Signed in');
+    await call('browser', { op: 'close' });
+    console.log(
+      JSON.stringify({
+        mcp: true,
+        containerCount: 1,
+        terminalUid: 1000,
+        authenticatedUpload: accepted,
+        processedDownload: output,
+        privateProfile: true,
+        unprivileged: true,
+        noCookieTool: true,
+        snapshotPreservesFiles: true,
+        snapshotContainsLogin: false,
+        manualCaptureBlocked: true,
+        encryptedProfileRestored: true,
+      }),
+    );
+  } finally {
+    for (const id of [sandboxId, plainId, restoredId].filter(Boolean)) {
+      const removed = await fetch(origin + '/api/v1/sandboxes/' + id, {
+        method: 'DELETE',
+      });
+      assert(removed.ok, 'temporary sandbox removed');
+    }
+    if (snapshotId)
+      await fetch(origin + '/api/v1/snapshots/' + snapshotId, {
+        method: 'DELETE',
+      });
+    if (client) await client.close();
+    if (app) {
+      await app.get(getConnectionToken()).dropDatabase();
+      await app.close();
+    }
+    execFileSync('docker', ['image', 'rm', fixtureImage], { stdio: 'ignore' });
+    site.closeAllConnections();
+    await new Promise((r) => site.close(r));
+    process.chdir(repo);
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}
+test()
+  .then(() => process.exit(0))
+  .catch((e) => {
+    console.error(e.message);
+    process.exit(1);
+  });

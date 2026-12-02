@@ -71,6 +71,7 @@ export const sandboxesApi = {
     snapshotId?: string;
     fromHotPool?: boolean;
     hotReserved?: boolean;
+    browserEnabled?: boolean;
     sortBy?: 'activity' | 'created';
   }): Promise<AxiosResponse<PaginatedResponse<SandboxDto>>> {
     return api.get('/sandboxes', { params });

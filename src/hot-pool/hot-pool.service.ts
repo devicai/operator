@@ -251,7 +251,10 @@ export class HotPoolService implements OnModuleInit {
    * Throws BadRequest when no sandbox is available — caller is expected to
    * fall back to the regular create path.
    */
-  async claim(dto: ClaimHotDto): Promise<SandboxDocument> {
+  async claim(
+    dto: ClaimHotDto,
+    terminalOnly = false,
+  ): Promise<SandboxDocument> {
     if (!this.liveConfig.enabled || !this.liveConfig.snapshotId) {
       throw new BadRequestException(
         'Hot pool is disabled or has no snapshot configured',
@@ -275,6 +278,7 @@ export class HotPoolService implements OnModuleInit {
           ttlSeconds,
           maxTtlSeconds: this.config.defaults.maxTtlSeconds,
           autoExtend: dto.autoExtend,
+          ...(terminalOnly && { terminalOnly }),
         },
       );
       if (!candidate) break;

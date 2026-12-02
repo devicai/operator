@@ -1,3 +1,6 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { ForbiddenException } from '@nestjs/common';
+import { browserControlRequest, browserRequest } from './browser-request';
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, ServiceUnavailableException, forwardRef, Optional } from '@nestjs/common';
 import * as net from 'net';
 import { randomUUID } from 'crypto';
@@ -81,7 +84,7 @@ export class SandboxesService {
   ) {}
 
   async create(dto: CreateSandboxDto, scope: ExtensionScope): Promise<SandboxDocument> {
-    if (dto.useHotPool && this.hotPool) {
+    if (dto.useHotPool && !dto.browserEnabled && this.hotPool) {
       try {
         // The pool serves whatever it pre-warmed, so image/cpu/memory of a
         // profile can't be honored — but its TTL can, and must be: a caller
@@ -92,7 +95,7 @@ export class SandboxesService {
           bindingId: dto.bindingId,
           ttlSeconds,
           autoExtend: dto.autoExtend,
-        });
+        }, true);
         this.logger.log(
           `Sandbox ${claimed.sandboxId} served from hot pool (binding=${dto.bindingId ?? '-'})`,
         );
@@ -134,6 +137,16 @@ export class SandboxesService {
         dto.exposedHttpPort ?? profile.exposedHttpPort ?? exposedHttpPort;
     }
 
+    if (dto.browserEnabled) {
+      if (!this.config.browser?.image || this.config.runtime.type !== 'docker')
+        throw new BadRequestException('ISOLATED_BROWSER_NOT_CONFIGURED');
+      if (dto.image && dto.image !== this.config.browser.image)
+        throw new BadRequestException('INCOMPATIBLE_BROWSER_IMAGE');
+      if (workdir !== '/workspace')
+        throw new BadRequestException('BROWSER_REQUIRES_WORKSPACE_DIRECTORY');
+      image = this.config.browser.image;
+      memoryMib = Math.max(memoryMib, 512);
+    }
     if (ttlSeconds > defaults.maxTtlSeconds) {
       ttlSeconds = defaults.maxTtlSeconds;
     }
@@ -197,6 +210,7 @@ export class SandboxesService {
         currentCwd: workdir,
         cpus,
         memoryMib,
+        browserEnabled: dto.browserEnabled === true,
         envVars,
         ports,
         ttlSeconds,
@@ -218,6 +232,7 @@ export class SandboxesService {
         workdir,
         cpus,
         memoryMib,
+        browserEnabled: dto.browserEnabled === true,
         env: envVars,
         ports,
         networkPolicy: networkPolicy as 'allow-all' | 'deny-all',
@@ -296,12 +311,15 @@ export class SandboxesService {
       fromHotPool?: boolean;
       /** Only pods idle in the pool (true) or everything but them (false). */
       hotReserved?: boolean;
+      browserEnabled?: boolean;
       /** `activity` (default) sorts by claim time, falling back to creation. */
       sortBy?: 'activity' | 'created';
     },
   ): Promise<PaginatedResponse<SandboxDocument>> {
     const filter: Record<string, any> = {};
     if (options?.status) filter.status = options.status;
+    if (options?.browserEnabled !== undefined)
+      filter.browserEnabled = options.browserEnabled ? true : { $ne: true };
     if (options?.hotReserved !== undefined) {
       filter.hotReserved = options.hotReserved
         ? true
@@ -349,13 +367,25 @@ export class SandboxesService {
     bindingId: string,
     profileId: string | undefined,
     scope: ExtensionScope,
-    options?: { autoExtend?: boolean },
+    options?: { autoExtend?: boolean; browserEnabled?: boolean },
   ): Promise<SandboxDocument> {
     const existing = await this.sandboxRepo.findByBinding(bindingId, scope);
-    if (existing && existing.status === SandboxStatus.RUNNING) return existing;
+    if (existing && existing.status === SandboxStatus.RUNNING) {
+      if (
+        options?.browserEnabled !== undefined &&
+        options.browserEnabled !== !!existing.browserEnabled
+      )
+        throw new ConflictException('BOUND_SANDBOX_BROWSER_SETTING_DIFFERS');
+      return existing;
+    }
 
     return this.create(
-      { bindingId, profileId, autoExtend: options?.autoExtend },
+      {
+        bindingId,
+        profileId,
+        autoExtend: options?.autoExtend,
+        browserEnabled: options?.browserEnabled,
+      },
       scope,
     );
   }
@@ -553,6 +583,48 @@ export class SandboxesService {
       stderr: result.stderr,
       cwd: newCwd,
     };
+  }
+
+  async browser(id: string, value: unknown, scope: ExtensionScope) {
+    return this.runBrowser(id, browserRequest(value), scope);
+  }
+  async browserControl(
+    id: string,
+    value: unknown,
+    scope: ExtensionScope,
+    credential?: string,
+  ) {
+    const secret = process.env.OPERATOR_BROWSER_CONTROL_KEY;
+    const hash = (s: string) => createHash('sha256').update(s).digest();
+    if (
+      !secret ||
+      !credential ||
+      !timingSafeEqual(hash(secret), hash(credential))
+    )
+      throw new ForbiddenException('BROWSER_CONTROL_DENIED');
+    return this.runBrowser(id, browserControlRequest(value), scope);
+  }
+  private async runBrowser(
+    id: string,
+    request:
+      | ReturnType<typeof browserRequest>
+      | ReturnType<typeof browserControlRequest>,
+    scope: ExtensionScope,
+  ) {
+    const doc = await this.findById(id, scope);
+    if (
+      !doc.browserEnabled ||
+      !this.config.browser?.image ||
+      doc.image !== this.config.browser.image
+    )
+      throw new BadRequestException('ISOLATED_BROWSER_IMAGE_REQUIRED');
+    if (doc.status !== SandboxStatus.RUNNING)
+      throw new BadRequestException('BROWSER_SANDBOX_NOT_RUNNING');
+    if (request.op !== 'frame') await this.maybeAutoExtend(doc);
+    const sandbox = await this.getSandboxInstance(doc);
+    if (!sandbox.browser)
+      throw new BadRequestException('ISOLATED_BROWSER_UNAVAILABLE');
+    return sandbox.browser(request);
   }
 
   async writeFile(
@@ -1208,6 +1280,7 @@ export class SandboxesService {
       image: doc.image,
       cpus: doc.cpus,
       memoryMib: doc.memoryMib,
+      browserEnabled: !!doc.browserEnabled,
       currentCwd: doc.currentCwd,
       commandCount: doc.commandCount,
       remainingSeconds: Math.floor(remainingMs / 1000),
