@@ -99,6 +99,15 @@ async function test() {
         );
         return;
       }
+      if (req.url === '/cursor' || req.url === '/cursor?step=2') {
+        res.setHeader('content-type', 'text/html');
+        res.end(`<body style="height:300vh"><input aria-label="Draft" style="position:fixed;top:12%;left:10%">
+          <label id="location" style="position:fixed;bottom:0">At top</label><input aria-labelledby="location">
+          <a style="position:fixed;top:60%;left:70%" href="/cursor?step=2#part">Next</a>
+          <script>onscroll=()=>document.querySelector('#location').textContent='Scrolled';
+            document.querySelector('[aria-label]').oninput=(e)=>e.target.setAttribute('aria-label','Edited draft');</script>`);
+        return;
+      }
       if (req.url === '/credentials') {
         res.setHeader('content-type', 'text/html');
         res.end(`<label for="account">Work email</label><input id="account" type="email">
@@ -503,6 +512,56 @@ async function test() {
     }
     console.log(
       'Verified continuous JPEG, rate limit, stream privacy boundaries and labeled private fields.',
+    );
+    const use = (op, args = {}) =>
+      direct('sandboxes/' + sandboxId + '/browser', { session: sid, op, args });
+    const targetUrl = new URL('/cursor?step=2#part', fixture).href;
+    await use('navigate', { url: new URL('/cursor', fixture).href });
+    const cues = await readStream({ fps: 1 });
+    assert(parse((await cues.next()).value).screenshot);
+    // A direct URL that does not match a visible link must not invent a target.
+    await use('navigate', { url: new URL('/cursor#direct', fixture).href });
+    for (let i = 0; i < 2; i++)
+      assert(!parse((await cues.next()).value).cursor);
+    await use('navigate', { url: targetUrl });
+    const nextCue = async () => {
+      for (let item = await cues.next(); !item.done; item = await cues.next()) {
+        const packet = parse(item.value);
+        if (packet.cursor) {
+          assert(packet.screenshot);
+          return packet.cursor;
+        }
+      }
+      throw Error('Missing cursor');
+    };
+    const link = await nextCue();
+    assert(link.x > 0.7 && link.x < 0.8 && link.y > 0.6 && link.y < 0.7);
+    const draft = (await use('observe')).elements.find(
+      (el) => el.tag === 'input',
+    );
+    const clickedPage = await use('action', { type: 'click', ref: draft.ref });
+    const click = await nextCue();
+    assert(click.x > 0.1 && click.x < 0.3 && click.y > 0.12 && click.y < 0.2);
+    assert.equal(clickedPage.url, targetUrl);
+    await use('action', { type: 'type', text: 'qa draft' });
+    await use('action', { type: 'scroll', amount: 500 });
+    await use('action', { type: 'wait', ms: 100 });
+    const requestsBeforeTake = documentRequests;
+    for (let i = 0; i < 2; i++) {
+      const current = await privCall(sandboxId, sid, 'take_control', {
+        owner,
+        currentPage: true,
+      });
+      assert.equal(current.url, targetUrl);
+      assert.equal(current.saveOrigin, new URL(fixture).origin);
+      assert(current.fields.some((f) => f.label === 'Edited draft'));
+      assert(current.fields.some((f) => f.label === 'Scrolled'));
+    }
+    assert.equal(documentRequests, requestsBeforeTake);
+    assert.equal((await use('frame')).error, 'BROWSER_UNDER_MANUAL_CONTROL');
+    await privCall(sandboxId, sid, 'release', { owner });
+    console.log(
+      'Verified link and element cursor coordinates, in-place takeover and resume without navigation.',
     );
     const snap = await direct('snapshots', {
       sandboxId,

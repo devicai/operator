@@ -5,6 +5,7 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const puppeteer = require('puppeteer');
 const profiles = require('./profile.cjs');
+const { agentTarget } = require('./agent-cursor.cjs');
 const { detectedFields, fillField } = require('./private-fields.cjs');
 let manualOwner, manualOrigin;
 const viewers = new Map();
@@ -43,13 +44,15 @@ async function broadcast() {
       );
       if (ready.length) {
         const currentPage = page;
-        const screenshot = await screen();
+        const screenshot = ready.some(([, viewer]) => !viewer.targetFrame)
+          ? await screen()
+          : undefined;
         const withFields =
           manualOwner && ready.some(([, v]) => v.metadata <= now);
         const fields = withFields
           ? await detectedFields(currentPage)
           : undefined;
-        const frame = JSON.stringify({ screenshot }) + '\n';
+        const frame = screenshot && JSON.stringify({ screenshot }) + '\n';
         for (const [res, viewer] of ready) {
           // A takeover or release may have happened while capturing this frame.
           if (!viewers.has(res)) continue;
@@ -59,8 +62,12 @@ async function broadcast() {
             );
             viewer.metadata = now + 800;
           }
-          res.write(frame);
-          viewer.next = now + viewer.interval;
+          const targetFrame = viewer.targetFrame;
+          res.write(targetFrame || frame);
+          viewer.targetFrame = undefined;
+          viewer.next =
+            performance.now() +
+            (targetFrame ? Math.max(viewer.interval, 430) : viewer.interval);
         }
       }
       if (viewers.size) {
@@ -74,11 +81,30 @@ async function broadcast() {
     streaming = false;
   }
 }
+// Only public subscribers receive the cue. Hold the source image briefly so
+// a link remains visible while the viewer animates toward it across navigation.
+async function showAgentTarget(target) {
+  if (!viewers.size || manualOwner) return;
+  const recipients = [...viewers];
+  try {
+    const cursor = await agentTarget(page, target);
+    if (!cursor) return;
+    const frame = JSON.stringify({ cursor, screenshot: await screen() }) + '\n';
+    for (const [res, viewer] of recipients) {
+      if (!viewers.has(res) || res.writableNeedDrain) continue;
+      // Each viewer gets the latest action at its own selected frame rate.
+      viewer.targetFrame = frame;
+    }
+  } catch {
+    // A detached element or a closed viewer must not interrupt the agent.
+  }
+}
 async function privateFrame() {
   return {
     screenshot: await screen(),
     url: page.url(),
     fields: await detectedFields(page),
+    saveOrigin: manualOrigin,
   };
 }
 const dir = process.argv[2],
@@ -176,6 +202,7 @@ async function upload(ref, relative) {
       mode: 0o600,
       flag: 'wx',
     });
+    await showAgentTarget({ selector: element(ref) });
     await el.uploadFile(copy);
     // Chromium reads selected files when the page submits its form.
   } finally {
@@ -258,15 +285,26 @@ async function handle({ op, args = {} }) {
   }
   if (op === 'release' && !manualOwner) return { released: true };
   if (op === 'take_control') {
-    const origin = profiles.originOf(args.origin);
+    const requestedOrigin = args.currentPage
+      ? undefined
+      : profiles.originOf(args.origin);
     if (manualOwner && manualOwner !== args.owner)
       throw Error('Browser is under manual control');
     if (!manualOwner) {
       stopStreams();
       manualOwner = args.owner;
-      manualOrigin = origin;
-      // A timeout can leave a partly loaded sign-in page. Keep it private until release.
-      await page.goto(origin, { waitUntil: 'domcontentloaded' });
+      manualOrigin = requestedOrigin;
+      if (requestedOrigin) {
+        // Keep a partly loaded login page private if navigation times out.
+        await page.goto(requestedOrigin, { waitUntil: 'domcontentloaded' });
+      } else {
+        // Keep the live document (including its history, scroll and form state).
+        try {
+          manualOrigin = profiles.originOf(page.url());
+        } catch {
+          // A blank or HTTP page has no HTTPS storage origin yet.
+        }
+      }
     }
     return privateFrame();
   }
@@ -308,7 +346,9 @@ async function handle({ op, args = {} }) {
       };
     if (op !== 'private_action') throw Error('Invalid manual action');
     if (args.type === 'navigate') {
+      const origin = profiles.originOf(args.url);
       await page.goto(checkedUrl(args.url), { waitUntil: 'domcontentloaded' });
+      manualOrigin ??= origin;
       return privateFrame();
     }
     if (args.type === 'click') await page.mouse.click(args.x, args.y);
@@ -327,7 +367,8 @@ async function handle({ op, args = {} }) {
     op = 'navigate';
   }
   if (!page) throw Error('Browser closed');
-  if (op === 'frame') return { screenshot: await screen() };
+  if (op === 'frame')
+    return { screenshot: await screen(), currentPageControl: true };
   if (op === 'observe') return observed();
   if (op === 'element')
     return (
@@ -335,6 +376,7 @@ async function handle({ op, args = {} }) {
     );
   if (op === 'navigate') {
     const url = checkedUrl(args.url);
+    await showAgentTarget({ href: url });
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded' });
     } catch (error) {
@@ -348,15 +390,22 @@ async function handle({ op, args = {} }) {
   } else if (op === 'action') {
     switch (args.type) {
       case 'click':
+        await showAgentTarget(
+          args.ref
+            ? { selector: element(args.ref), scroll: true }
+            : { x: args.x, y: args.y },
+        );
         args.ref
           ? await page.click(element(args.ref))
           : await page.mouse.click(args.x, args.y);
         break;
       case 'type':
         if (args.ref) await page.focus(element(args.ref));
+        await showAgentTarget({ focused: true });
         await page.keyboard.type(args.text || '');
         break;
       case 'press':
+        await showAgentTarget({ focused: true });
         await page.keyboard.press(args.key || 'Enter');
         break;
       case 'scroll':

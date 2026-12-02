@@ -99,7 +99,10 @@ const encrypted = z.union([
 ]);
 const controlArgs = {
   terminate: z.object({}).strict(),
-  take_control: z.object({ owner, origin: https }).strict(),
+  take_control: z.union([
+    z.object({ owner, origin: https }).strict(),
+    z.object({ owner, currentPage: z.literal(true) }).strict(),
+  ]),
   private_frame: z.object({ owner }).strict(),
   private_action: z.discriminatedUnion('type', [
     z
