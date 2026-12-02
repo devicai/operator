@@ -222,7 +222,17 @@ async function handle({ op, args = {} }) {
       return { released: true };
     }
     if (op === 'seal_site')
-      return { records: await profiles.save(page, args.key, manualOrigin) };
+      return {
+        records: await profiles.save(
+          page,
+          args.key,
+          manualOrigin,
+          args.includeLocalStorage === true,
+        ),
+        ...(args.includeLocalStorage === true && {
+          localStorageIncluded: true,
+        }),
+      };
     if (op !== 'private_action') throw Error('Invalid manual action');
     if (args.type === 'navigate') {
       await page.goto(checkedUrl(args.url), { waitUntil: 'domcontentloaded' });
@@ -308,8 +318,17 @@ server = http.createServer(async (req, res) => {
     const work = queue.then(() => handle(msg));
     queue = work.catch(() => {});
     res.end(JSON.stringify(await work));
-  } catch {
-    res.end(JSON.stringify({ error: 'Browser operation failed' }));
+  } catch (error) {
+    res.end(
+      JSON.stringify({
+        error: [
+          'BROWSER_SITE_STORAGE_TOO_LARGE',
+          'BROWSER_RETURN_TO_LOGIN_SITE',
+        ].includes(error.message)
+          ? error.message
+          : 'Browser operation failed',
+      }),
+    );
   }
 });
 server.listen(dir + '/control.sock');

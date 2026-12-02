@@ -20,10 +20,12 @@ const repo = path.resolve(__dirname, '../..');
 async function test() {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'operator-browser-'));
   const cookie = randomBytes(24).toString('hex'),
+    storageValue = randomBytes(24).toString('hex'),
     image =
       process.env.QA_BROWSER_IMAGE || 'devic-workspace-browser:two-users-qa';
   const db = 'browser_qa_' + randomUUID().replaceAll('-', '');
   let accepted = false,
+    documentRequests = 0,
     downloaded = false,
     app,
     client,
@@ -84,10 +86,17 @@ async function test() {
   const site = https.createServer(
     { cert: pem, key: await fs.readFile(priv) },
     async (req, res) => {
+      documentRequests++;
       const auth = req.headers.cookie === 'qa=' + cookie;
       if (req.url === '/status') {
         res.setHeader('Content-Type', 'text/html');
-        res.end(auth ? '<title>Signed in</title>' : '<title>Guest</title>');
+        res.end(
+          auth
+            ? '<title>Cookie only</title><script>if(localStorage.getItem("qa") === ' +
+                JSON.stringify(storageValue) +
+                ') document.title="Signed in"</script>'
+            : '<title>Guest</title>',
+        );
         return;
       }
       if (req.url === '/' || req.url === '/start') {
@@ -97,7 +106,9 @@ async function test() {
         );
         res.setHeader('Content-Type', 'text/html');
         res.end(
-          '<title>Document exchange</title><form method="post" action="/receive" enctype="multipart/form-data"><input type="file" name="document"><button>Submit</button></form>',
+          '<title>Document exchange</title><script>localStorage.setItem("qa",' +
+            JSON.stringify(storageValue) +
+            ');sessionStorage.setItem("temporary","session only")</script><form method="post" action="/receive" enctype="multipart/form-data"><input type="file" name="document"><button>Submit</button></form>',
         );
         return;
       }
@@ -131,8 +142,18 @@ async function test() {
       res.end();
     },
   );
+  const otherSite = https.createServer(
+    { cert: pem, key: await fs.readFile(priv) },
+    (_req, res) => {
+      res.setHeader('Content-Type', 'text/html');
+      res.end(
+        '<title>Loading</title><script>document.title=localStorage.getItem("qa")===null?"Empty":"Unexpected entry"</script>',
+      );
+    },
+  );
   try {
     await new Promise((resolve) => site.listen(0, resolve));
+    await new Promise((resolve) => otherSite.listen(0, resolve));
     const fixture =
       'https://host.docker.internal:' + site.address().port + '/start';
     await fs.writeFile(
@@ -359,14 +380,30 @@ async function test() {
       op: 'frame',
     });
     assert.equal(publicFrame.error, 'BROWSER_UNDER_MANUAL_CONTROL');
-    const save = await privCall(sandboxId, sid, 'seal_site', {
+    const cookieOnly = await privCall(sandboxId, sid, 'seal_site', {
       owner,
       key: vaultKey,
     });
-    assert.equal(save.records.length, 1);
-    assert.equal(save.records[0].name, 'qa');
+    assert.equal(cookieOnly.records.length, 1);
+    const beforeSave = documentRequests;
+    const save = await privCall(sandboxId, sid, 'seal_site', {
+      owner,
+      key: vaultKey,
+      includeLocalStorage: true,
+    });
+    assert.equal(save.localStorageIncluded, true);
+    assert.equal(documentRequests, beforeSave);
+    assert.deepEqual(
+      save.records.map((r) => [r.type || 'cookie', r.name]),
+      [
+        ['cookie', 'qa'],
+        ['localStorage', 'qa'],
+      ],
+    );
+    assert.notEqual(save.records[0].id, save.records[1].id);
     assert(!stringify(save).includes(cookie));
-    assert(!('value' in save.records[0]));
+    assert(!stringify(save).includes(storageValue));
+    assert(save.records.every((r) => !('value' in r)));
     await privCall(sandboxId, sid, 'release', { owner });
     const snap = await direct('snapshots', {
       sandboxId,
@@ -392,16 +429,24 @@ async function test() {
       },
     );
     assert.equal(restoredBrowser.title, 'Guest');
+    const beforeRestore = documentRequests;
     await privCall(restoredId, '1'.repeat(24), 'restore_profile', {
       key: vaultKey,
       records: save.records,
     });
+    assert.equal(documentRequests, beforeRestore);
     const signed = await direct('sandboxes/' + restoredId + '/browser', {
       session: '1'.repeat(24),
       op: 'navigate',
       args: { url: fixture.replace('/start', '/status') },
     });
     assert.equal(signed.title, 'Signed in');
+    const otherOrigin = await direct('sandboxes/' + restoredId + '/browser', {
+      session: '1'.repeat(24),
+      op: 'navigate',
+      args: { url: 'https://host.docker.internal:' + otherSite.address().port },
+    });
+    assert.equal(otherOrigin.title, 'Empty');
     await call('browser', { op: 'close' });
     console.log(
       JSON.stringify({
@@ -438,6 +483,8 @@ async function test() {
     execFileSync('docker', ['image', 'rm', fixtureImage], { stdio: 'ignore' });
     site.closeAllConnections();
     await new Promise((r) => site.close(r));
+    otherSite.closeAllConnections();
+    await new Promise((r) => otherSite.close(r));
     process.chdir(repo);
     await fs.rm(temp, { recursive: true, force: true });
   }

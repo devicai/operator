@@ -75,7 +75,7 @@ export function browserRequest(value: unknown): BrowserRequest {
 const owner = z.string().regex(/^[a-f0-9]{64}$/);
 const https = url.refine((u) => u.startsWith('https://'));
 const key = z.string().regex(/^[A-Za-z0-9+/]{43}=$/);
-const encrypted = z
+const cookie = z
   .object({
     id: z.string().regex(/^[a-f0-9]{64}$/),
     origin: https,
@@ -86,6 +86,17 @@ const encrypted = z
     data: z.string().max(32000),
   })
   .strict();
+const encrypted = z.union([
+  cookie,
+  cookie
+    .omit({ expires: true })
+    .extend({
+      type: z.literal('localStorage'),
+      name: z.string().max(8 * 1024 * 1024),
+      data: z.string().max(8 * 1024 * 1024),
+    })
+    .strict(),
+]);
 const controlArgs = {
   terminate: z.object({}).strict(),
   take_control: z.object({ owner, origin: https }).strict(),
@@ -121,7 +132,9 @@ const controlArgs = {
       .strict(),
   ]),
   release: z.object({ owner }).strict(),
-  seal_site: z.object({ owner, key }).strict(),
+  seal_site: z
+    .object({ owner, key, includeLocalStorage: z.boolean().optional() })
+    .strict(),
   restore_profile: z
     .object({ key, records: z.array(encrypted).max(1000) })
     .strict(),
