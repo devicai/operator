@@ -83,13 +83,22 @@ async function broadcast() {
 }
 // Only public subscribers receive the cue. Hold the source image briefly so
 // a link remains visible while the viewer animates toward it across navigation.
+// The resolved target is also returned with the action's observation, so a
+// recorded replay can move its cursor the same way the live view does.
+let lastTarget;
 async function showAgentTarget(target) {
-  if (!viewers.size || manualOwner) return;
+  if (manualOwner) return;
   const recipients = [...viewers];
   try {
     const cursor = await agentTarget(page, target);
     if (!cursor) return;
-    const frame = JSON.stringify({ cursor, screenshot: await screen() }) + '\n';
+    lastTarget = cursor;
+    if (!recipients.length) return;
+    const frame =
+      JSON.stringify({
+        cursor: { x: cursor.x, y: cursor.y },
+        screenshot: await screen(),
+      }) + '\n';
     for (const [res, viewer] of recipients) {
       if (!viewers.has(res) || res.writableNeedDrain) continue;
       // Each viewer gets the latest action at its own selected frame rate.
@@ -151,11 +160,14 @@ async function observed() {
         }),
   );
   refs = elements;
+  const target = lastTarget;
+  lastTarget = undefined;
   return {
     url: page.url(),
     title: await page.title(),
     elements,
     totalElements: elements.length,
+    ...(target && { target }),
     screenshot: await screen(),
   };
 }
@@ -374,6 +386,7 @@ async function handle({ op, args = {} }) {
     return (
       refs.find((e) => e.ref === args.ref) || { error: 'Unknown reference' }
     );
+  lastTarget = undefined;
   if (op === 'navigate') {
     const url = checkedUrl(args.url);
     await showAgentTarget({ href: url });
