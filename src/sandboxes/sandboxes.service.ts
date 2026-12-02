@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { ForbiddenException } from '@nestjs/common';
-import { browserControlRequest, browserRequest } from './browser-request';
+import { browserControlRequest, browserRequest, browserStreamRequest } from './browser-request';
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, ServiceUnavailableException, forwardRef, Optional } from '@nestjs/common';
 import * as net from 'net';
 import { randomUUID } from 'crypto';
@@ -594,6 +594,10 @@ export class SandboxesService {
     scope: ExtensionScope,
     credential?: string,
   ) {
+    this.requireBrowserControl(credential);
+    return this.runBrowser(id, browserControlRequest(value), scope);
+  }
+  private requireBrowserControl(credential?: string) {
     const secret = process.env.OPERATOR_BROWSER_CONTROL_KEY;
     const hash = (s: string) => createHash('sha256').update(s).digest();
     if (
@@ -602,7 +606,20 @@ export class SandboxesService {
       !timingSafeEqual(hash(secret), hash(credential))
     )
       throw new ForbiddenException('BROWSER_CONTROL_DENIED');
-    return this.runBrowser(id, browserControlRequest(value), scope);
+  }
+  async browserStream(
+    id: string,
+    value: unknown,
+    scope: ExtensionScope,
+    signal: AbortSignal,
+    credential?: string,
+  ) {
+    this.requireBrowserControl(credential);
+    const request = browserStreamRequest(value);
+    const sandbox = await this.browserSandbox(id, scope, false);
+    if (!sandbox.browserStream)
+      throw new BadRequestException('ISOLATED_BROWSER_UNAVAILABLE');
+    return sandbox.browserStream(request, signal);
   }
   private async runBrowser(
     id: string,
@@ -610,6 +627,21 @@ export class SandboxesService {
       | ReturnType<typeof browserRequest>
       | ReturnType<typeof browserControlRequest>,
     scope: ExtensionScope,
+  ) {
+    const sandbox = await this.browserSandbox(
+      id,
+      scope,
+      request.op !== 'frame',
+    );
+    if (!sandbox.browser)
+      throw new BadRequestException('ISOLATED_BROWSER_UNAVAILABLE');
+    return sandbox.browser(request);
+  }
+
+  private async browserSandbox(
+    id: string,
+    scope: ExtensionScope,
+    extend: boolean,
   ) {
     const doc = await this.findById(id, scope);
     if (
@@ -620,11 +652,8 @@ export class SandboxesService {
       throw new BadRequestException('ISOLATED_BROWSER_IMAGE_REQUIRED');
     if (doc.status !== SandboxStatus.RUNNING)
       throw new BadRequestException('BROWSER_SANDBOX_NOT_RUNNING');
-    if (request.op !== 'frame') await this.maybeAutoExtend(doc);
-    const sandbox = await this.getSandboxInstance(doc);
-    if (!sandbox.browser)
-      throw new BadRequestException('ISOLATED_BROWSER_UNAVAILABLE');
-    return sandbox.browser(request);
+    if (extend) await this.maybeAutoExtend(doc);
+    return this.getSandboxInstance(doc);
   }
 
   async writeFile(

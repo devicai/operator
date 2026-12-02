@@ -99,6 +99,16 @@ async function test() {
         );
         return;
       }
+      if (req.url === '/credentials') {
+        res.setHeader('content-type', 'text/html');
+        res.end(`<label for="account">Work email</label><input id="account" type="email">
+          <span id="pw-label">Passphrase</span><input id="pw" type="password" aria-labelledby="pw-label">
+          <input type="hidden" name="hidden"><input disabled name="disabled">
+          <script>pw.onchange=() => { if (account.value === 'user@example.test' && pw.value === 'test-only-password') {
+            pw.remove(); const next = document.createElement('input'); next.placeholder = 'Verification code'; document.body.append(next);
+          } }</script>`);
+        return;
+      }
       if (req.url === '/' || req.url === '/start') {
         res.setHeader(
           'Set-Cookie',
@@ -371,10 +381,93 @@ async function test() {
       session: sid,
       op: 'open',
     });
+    const requestStream = (
+      args,
+      credential = process.env.OPERATOR_BROWSER_CONTROL_KEY,
+    ) =>
+      fetch(origin + '/api/v1/sandboxes/' + sandboxId + '/browser/stream', {
+        method: 'POST',
+        signal: AbortSignal.timeout(20000),
+        headers: {
+          'content-type': 'application/json',
+          'x-operator-browser-control': credential,
+        },
+        body: stringify({ session: sid, op: 'stream', args }),
+      });
+    const readStream = async (args) => {
+      const response = await requestStream(args);
+      assert.equal(response.status, 200);
+      const lines = require('node:readline').createInterface({
+        input: require('node:stream').Readable.fromWeb(response.body),
+      });
+      return lines[Symbol.asyncIterator]();
+    };
+    assert.equal((await requestStream({ fps: 11 })).status, 400);
+    assert.equal((await requestStream({ fps: 5 }, 'incorrect')).status, 403);
+    const liveStream = await readStream({ fps: 1 });
+    const blankFrame = parse((await liveStream.next()).value);
+    assert(blankFrame.screenshot);
+    const firstAt = Date.now();
+    assert(parse((await liveStream.next()).value).screenshot);
+    assert(Date.now() - firstAt > 650, 'source respects viewer FPS');
     await privCall(sandboxId, sid, 'take_control', {
       owner,
       origin: new URL(fixture).origin,
     });
+    for (
+      let pending = await liveStream.next();
+      !pending.done;
+      pending = await liveStream.next()
+    ) {
+      // Only a public frame already in transit before takeover may still arrive.
+      assert.deepEqual(parse(pending.value), blankFrame);
+    }
+    const refused = await readStream({ fps: 1 });
+    assert(parse((await refused.next()).value).error);
+    const priv = (args) =>
+      privCall(sandboxId, sid, 'private_action', { owner, ...args });
+    const form = await priv({
+      type: 'navigate',
+      url: new URL('/credentials', fixture).href,
+    });
+    assert.deepEqual(
+      form.fields.map((f) => [f.label, f.type]),
+      [
+        ['Work email', 'email'],
+        ['Passphrase', 'password'],
+      ],
+    );
+    const [email, password] = form.fields;
+    const privateStream = await readStream({ owner, fps: 5 });
+    const meta = parse((await privateStream.next()).value);
+    assert.deepEqual(meta.fields, form.fields);
+    assert(parse((await privateStream.next()).value).screenshot);
+    await priv({ type: 'fill', field: email.id, text: 'user@example.test' });
+    const next = await priv({
+      type: 'fill',
+      field: password.id,
+      text: 'test-only-password',
+    });
+    assert(next.fields.some((f) => f.label === 'Verification code'));
+    assert(next.fields.every((f) => !('value' in f)));
+    const stale = await fetch(
+      origin + '/api/v1/sandboxes/' + sandboxId + '/browser/control',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-operator-browser-control':
+            process.env.OPERATOR_BROWSER_CONTROL_KEY,
+        },
+        body: stringify({
+          session: sid,
+          op: 'private_action',
+          args: { owner, type: 'fill', field: password.id, text: 'stale' },
+        }),
+      },
+    );
+    assert.equal((await stale.json()).error, 'BROWSER_FIELD_CHANGED');
+    await priv({ type: 'navigate', url: new URL(fixture).origin });
     const publicFrame = await direct('sandboxes/' + sandboxId + '/browser', {
       session: sid,
       op: 'frame',
@@ -405,6 +498,12 @@ async function test() {
     assert(!stringify(save).includes(storageValue));
     assert(save.records.every((r) => !('value' in r)));
     await privCall(sandboxId, sid, 'release', { owner });
+    while (!(await privateStream.next()).done) {
+      /* drain pre-release frames */
+    }
+    console.log(
+      'Verified continuous JPEG, rate limit, stream privacy boundaries and labeled private fields.',
+    );
     const snap = await direct('snapshots', {
       sandboxId,
       scope: 'full',

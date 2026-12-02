@@ -5,7 +5,82 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const puppeteer = require('puppeteer');
 const profiles = require('./profile.cjs');
+const { detectedFields, fillField } = require('./private-fields.cjs');
 let manualOwner, manualOrigin;
+const viewers = new Map();
+let streaming = false;
+let switching = false;
+function stopStreams() {
+  for (const res of viewers.keys()) res.end();
+  viewers.clear();
+}
+function subscribe(args, res) {
+  if (
+    switching ||
+    !page ||
+    args.owner !== manualOwner ||
+    !Number.isInteger(args.fps) ||
+    args.fps < 1 ||
+    args.fps > 10 ||
+    viewers.size >= 16
+  ) {
+    res.end(JSON.stringify({ error: 'BROWSER_STREAM_UNAVAILABLE' }) + '\n');
+    return;
+  }
+  res.setHeader('content-type', 'application/x-ndjson');
+  res.flushHeaders();
+  viewers.set(res, { next: 0, interval: 1000 / args.fps, metadata: 0 });
+  res.once('close', () => viewers.delete(res));
+  if (!streaming) void broadcast();
+}
+async function broadcast() {
+  streaming = true;
+  try {
+    while (viewers.size) {
+      const now = performance.now();
+      const ready = [...viewers].filter(
+        ([res, v]) => !res.writableNeedDrain && v.next <= now,
+      );
+      if (ready.length) {
+        const currentPage = page;
+        const screenshot = await screen();
+        const withFields =
+          manualOwner && ready.some(([, v]) => v.metadata <= now);
+        const fields = withFields
+          ? await detectedFields(currentPage)
+          : undefined;
+        const frame = JSON.stringify({ screenshot }) + '\n';
+        for (const [res, viewer] of ready) {
+          // A takeover or release may have happened while capturing this frame.
+          if (!viewers.has(res)) continue;
+          if (fields && viewer.metadata <= now) {
+            res.write(
+              JSON.stringify({ fields, url: currentPage.url() }) + '\n',
+            );
+            viewer.metadata = now + 800;
+          }
+          res.write(frame);
+          viewer.next = now + viewer.interval;
+        }
+      }
+      if (viewers.size) {
+        const next = Math.min(...[...viewers.values()].map((v) => v.next));
+        await delay(Math.max(8, next - performance.now()));
+      }
+    }
+  } catch {
+    stopStreams();
+  } finally {
+    streaming = false;
+  }
+}
+async function privateFrame() {
+  return {
+    screenshot: await screen(),
+    url: page.url(),
+    fields: await detectedFields(page),
+  };
+}
 const dir = process.argv[2],
   workspace = '/workspace';
 let browser,
@@ -177,6 +252,7 @@ async function restrictNavigation() {
 }
 async function handle({ op, args = {} }) {
   if (op === 'terminate') {
+    stopStreams();
     manualOwner = undefined;
     op = 'close';
   }
@@ -186,16 +262,13 @@ async function handle({ op, args = {} }) {
     if (manualOwner && manualOwner !== args.owner)
       throw Error('Browser is under manual control');
     if (!manualOwner) {
+      stopStreams();
       manualOwner = args.owner;
       manualOrigin = origin;
-      try {
-        await page.goto(origin, { waitUntil: 'domcontentloaded' });
-      } catch (error) {
-        manualOwner = undefined;
-        throw error;
-      }
+      // A timeout can leave a partly loaded sign-in page. Keep it private until release.
+      await page.goto(origin, { waitUntil: 'domcontentloaded' });
     }
-    return { screenshot: await screen(), url: page.url() };
+    return privateFrame();
   }
   if (op === 'restore_profile') {
     if (manualOwner) throw Error('Manual login in progress');
@@ -205,9 +278,9 @@ async function handle({ op, args = {} }) {
   if (manualOwner) {
     if (args.owner !== manualOwner)
       return { error: 'BROWSER_UNDER_MANUAL_CONTROL' };
-    if (op === 'private_frame')
-      return { screenshot: await screen(), url: page.url() };
+    if (op === 'private_frame') return privateFrame();
     if (op === 'release') {
+      stopStreams();
       // Close the human's tab, including its form fields and navigation history.
       // The fresh tab keeps only the browser context's authenticated session.
       const loginPage = page,
@@ -236,15 +309,16 @@ async function handle({ op, args = {} }) {
     if (op !== 'private_action') throw Error('Invalid manual action');
     if (args.type === 'navigate') {
       await page.goto(checkedUrl(args.url), { waitUntil: 'domcontentloaded' });
-      return { screenshot: await screen(), url: page.url() };
+      return privateFrame();
     }
     if (args.type === 'click') await page.mouse.click(args.x, args.y);
+    else if (args.type === 'fill') await fillField(page, args);
     else if (args.type === 'type') await page.keyboard.type(args.text);
     else if (args.type === 'press') await page.keyboard.press(args.key);
     else if (args.type === 'scroll')
       await page.mouse.wheel({ deltaY: args.amount });
     else throw Error('Invalid manual action');
-    return { screenshot: await screen(), url: page.url() };
+    return privateFrame();
   }
 
   if (op === 'open') {
@@ -297,6 +371,7 @@ async function handle({ op, args = {} }) {
         throw Error('Unsupported action');
     }
   } else if (op === 'close') {
+    stopStreams();
     await browser.close();
     page = null;
     server.close(async () => {
@@ -315,13 +390,27 @@ server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const msg = JSON.parse(Buffer.concat(chunks));
-    const work = queue.then(() => handle(msg));
+    if (msg.op === 'stream') {
+      subscribe(msg.args, res);
+      return;
+    }
+    const work = queue.then(async () => {
+      switching = ['take_control', 'release', 'terminate', 'close'].includes(
+        msg.op,
+      );
+      try {
+        return await handle(msg);
+      } finally {
+        switching = false;
+      }
+    });
     queue = work.catch(() => {});
     res.end(JSON.stringify(await work));
   } catch (error) {
     res.end(
       JSON.stringify({
         error: [
+          'BROWSER_FIELD_CHANGED',
           'BROWSER_SITE_STORAGE_TOO_LARGE',
           'BROWSER_RETURN_TO_LOGIN_SITE',
         ].includes(error.message)

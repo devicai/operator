@@ -102,6 +102,14 @@ const controlArgs = {
   take_control: z.object({ owner, origin: https }).strict(),
   private_frame: z.object({ owner }).strict(),
   private_action: z.discriminatedUnion('type', [
+    z
+      .object({
+        owner,
+        type: z.literal('fill'),
+        field: z.string().uuid(),
+        text: z.string().max(4096),
+      })
+      .strict(),
     z.object({ owner, type: z.literal('navigate'), url: https }).strict(),
     z
       .object({ owner, type: z.literal('click'), x: num(1920), y: num(1080) })
@@ -168,3 +176,22 @@ export function browserControlRequest(value: unknown): BrowserControlRequest {
     throw new BadRequestException('INVALID_BROWSER_CONTROL_ARGUMENTS');
   return { session: v.data.session, op: v.data.op, args: result.data };
 }
+
+export function browserStreamRequest(value: unknown) {
+  const parsed = z
+    .object({
+      session,
+      op: z.literal('stream'),
+      args: z
+        .object({
+          fps: z.number().int().min(1).max(10),
+          owner: owner.optional(),
+        })
+        .strict(),
+    })
+    .strict()
+    .safeParse(value);
+  if (!parsed.success) throw new BadRequestException('INVALID_BROWSER_STREAM');
+  return parsed.data;
+}
+export type BrowserStreamRequest = ReturnType<typeof browserStreamRequest>;

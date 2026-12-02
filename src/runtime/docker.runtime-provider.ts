@@ -1,6 +1,7 @@
 import type {
   BrowserControlRequest,
   BrowserRequest,
+  BrowserStreamRequest,
 } from '../sandboxes/browser-request';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
@@ -1067,7 +1068,7 @@ class DockerSandbox implements RuntimeSandbox {
     if (s) await s.close();
   }
 
-  async browser(request: BrowserRequest | BrowserControlRequest) {
+  private async browserExecOptions(stream = false) {
     const details = await this.container.inspect();
     if (
       details.Config.Labels?.['devic-sandbox.browser'] !== 'isolated-v1' ||
@@ -1079,8 +1080,57 @@ class DockerSandbox implements RuntimeSandbox {
     const cleanEnv = (details.Config.Env || []).map(
       (pair) => pair.split('=', 1)[0] + '=',
     );
+    return {
+      Env: cleanEnv,
+      User: '18081:18080',
+      WorkingDir: '/opt/devic-browser',
+      Cmd: [
+        '/usr/bin/env',
+        '-i',
+        'PATH=/usr/local/bin:/usr/bin:/bin',
+        'HOME=/run/devic-browser',
+        '/usr/local/bin/node',
+        stream ? '/opt/devic-browser/stream-client.cjs' : '/opt/devic-browser/client.cjs',
+      ],
+    };
+  }
+
+  async browserStream(request: BrowserStreamRequest, signal: AbortSignal) {
+    const options = await this.browserExecOptions(true);
+    const exec = await this.container.exec({
+      ...options,
+      AttachStdin: true,
+      AttachStdout: true,
+      AttachStderr: true,
+      Tty: false,
+    });
+    const raw = await exec.start({ hijack: true, stdin: true });
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    stderr.resume();
+    const close = () => stdout.destroy();
+    raw.once('error', close);
+    raw.once('end', () => stdout.end());
+    raw.once('close', () => stdout.end());
+    stdout.once('close', () => {
+      signal.removeEventListener('abort', close);
+      // Flush EOF to the helper even if the HTTP consumer paused mid-frame.
+      raw.resume();
+      raw.end(() => raw.destroy());
+    });
+    // Docker's demultiplexer does not propagate backpressure on its own.
+    stdout.on('pause', () => raw.pause());
+    stdout.on('resume', () => raw.resume());
+    this.container.modem.demuxStream(raw, stdout, stderr);
+    raw.write(JSON.stringify(request) + '\n');
+    if (signal.aborted) close();
+    else signal.addEventListener('abort', close, { once: true });
+    return stdout;
+  }
+
+  async browser(request: BrowserRequest | BrowserControlRequest) {
     const result = await this.execRaw('', {
-      browserEnv: cleanEnv,
+      browserOptions: await this.browserExecOptions(),
       input: Buffer.from(JSON.stringify(request)),
     });
     if (result.code !== 0) throw new Error('BROWSER_NOT_AVAILABLE');
@@ -1109,25 +1159,11 @@ class DockerSandbox implements RuntimeSandbox {
    */
   private async execRaw(
     command: string,
-    opts: { input?: Buffer; browserEnv?: string[] } = {},
+    opts: { input?: Buffer; browserOptions?: Docker.ExecCreateOptions } = {},
   ): Promise<{ code: number; stdout: Buffer; stderr: Buffer }> {
     const withStdin = opts.input !== undefined;
     const exec = await this.container.exec({
-      ...(opts.browserEnv
-        ? {
-            Env: opts.browserEnv,
-            User: '18081:18080',
-            WorkingDir: '/opt/devic-browser',
-            Cmd: [
-              '/usr/bin/env',
-              '-i',
-              'PATH=/usr/local/bin:/usr/bin:/bin',
-              'HOME=/run/devic-browser',
-              '/usr/local/bin/node',
-              '/opt/devic-browser/client.cjs',
-            ],
-          }
-        : { Cmd: ['/bin/sh', '-c', command] }),
+      ...(opts.browserOptions || { Cmd: ['/bin/sh', '-c', command] }),
       AttachStdin: withStdin,
       AttachStdout: true,
       AttachStderr: true,
