@@ -239,9 +239,8 @@ async function handle({ op, args = {} }) {
 
   if (op === 'open') {
     await start(args);
-    if (args.url)
-      await page.goto(checkedUrl(args.url), { waitUntil: 'domcontentloaded' });
-    return observed();
+    if (!args.url) return observed();
+    op = 'navigate';
   }
   if (!page) throw Error('Browser closed');
   if (op === 'frame') return { screenshot: await screen() };
@@ -251,7 +250,15 @@ async function handle({ op, args = {} }) {
       refs.find((e) => e.ref === args.ref) || { error: 'Unknown reference' }
     );
   if (op === 'navigate') {
-    await page.goto(checkedUrl(args.url), { waitUntil: 'domcontentloaded' });
+    const url = checkedUrl(args.url);
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
+    } catch (error) {
+      // Puppeteer's message can contain the full URL. Return only a fixed code.
+      if (/^net::ERR_NAME_NOT_RESOLVED\b/.test(error.message))
+        return { error: 'BROWSER_DNS_NOT_RESOLVED' };
+      return { error: 'BROWSER_NAVIGATION_UNCONFIRMED' };
+    }
   } else if (op === 'upload') {
     await upload(args.ref, args.path);
   } else if (op === 'action') {

@@ -62,7 +62,7 @@ async function test() {
     path.join(temp, 'wrapper'),
     '#!/bin/sh\nexec /usr/bin/chromium-fixture --ignore-certificate-errors-spki-list=' +
       spki +
-      ' "$@"\n',
+      ' "--host-resolver-rules=MAP missing.fixture.invalid ~NOTFOUND" "$@"\n',
   );
   await fs.writeFile(
     path.join(temp, 'Dockerfile'),
@@ -262,7 +262,22 @@ async function test() {
       },
     );
     assert.equal(denied.status, 400);
-    const page = await call('browser', { op: 'open', args: { url: fixture } });
+    const failedNavigation = await client.callTool({
+      name: 'browser',
+      arguments: {
+        op: 'open',
+        args: { url: 'https://missing.fixture.invalid' },
+      },
+    });
+    assert(failedNavigation.isError);
+    assert.equal(
+      failedNavigation.content[0].text,
+      'Error: BROWSER_DNS_NOT_RESOLVED',
+    );
+    const page = await call('browser', {
+      op: 'navigate',
+      args: { url: fixture },
+    });
     assert.equal(page.title, 'Document exchange');
     const file = page.elements.find((e) => e.type === 'file');
     assert(file);
