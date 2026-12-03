@@ -58,7 +58,11 @@ async function broadcast() {
           if (!viewers.has(res)) continue;
           if (fields && viewer.metadata <= now) {
             res.write(
-              JSON.stringify({ fields, url: currentPage.url() }) + '\n',
+              JSON.stringify({
+                fields,
+                url: currentPage.url(),
+                saveOrigin: manualOrigin,
+              }) + '\n',
             );
             viewer.metadata = now + 800;
           }
@@ -360,7 +364,8 @@ async function handle({ op, args = {} }) {
     if (args.type === 'navigate') {
       const origin = profiles.originOf(args.url);
       await page.goto(checkedUrl(args.url), { waitUntil: 'domcontentloaded' });
-      manualOrigin ??= origin;
+      // The person chose this site: it is the one their save keeps.
+      manualOrigin = origin;
       return privateFrame();
     }
     if (args.type === 'click') await page.mouse.click(args.x, args.y);
