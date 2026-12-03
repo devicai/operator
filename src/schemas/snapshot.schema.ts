@@ -46,6 +46,9 @@ export enum SnapshotSaveStage {
 
 @Schema({ timestamps: true, collection: 'snapshots' })
 export class Snapshot {
+  @Prop({ default: false })
+  browserEnabled?: boolean;
+
   /** Durable ownership, reserved only after the sandbox document exists. */
   @Prop()
   ownerSandboxId?: string;

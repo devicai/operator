@@ -93,6 +93,7 @@ const SandboxesPage: React.FC = () => {
   const recover = useRecoverSandbox();
   const [statusFilter, setStatusFilter] = useState<string | undefined>();
   const [snapshotFilter, setSnapshotFilter] = useState<string | undefined>();
+  const [browserFilter, setBrowserFilter] = useState<boolean>();
   const [originFilter, setOriginFilter] = useState<OriginFilter | undefined>();
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -111,6 +112,7 @@ const SandboxesPage: React.FC = () => {
 
   const { data, isLoading } = useSandboxes({
     status: statusFilter,
+    browserEnabled: browserFilter,
     snapshotId: snapshotFilter,
     ...(originFilter ? ORIGIN_QUERY[originFilter] : {}),
     limit: pageSize,
@@ -225,6 +227,7 @@ const SandboxesPage: React.FC = () => {
                 </a>
               </Tooltip>
             )}
+            {row.browserEnabled && <Tag color="blue">Browser enabled</Tag>}
             {row.bindingId && (
               <div><Tag style={{ fontSize: 10, marginTop: 2 }}>binding: {row.bindingId}</Tag></div>
             )}
@@ -533,6 +536,18 @@ const SandboxesPage: React.FC = () => {
               { label: 'Expired', value: 'expired' },
               { label: 'Recovery required', value: 'recovery_pending' },
               { label: 'Failed', value: 'failed' },
+            ]}
+          />
+          <Select
+            aria-label="Browser access"
+            placeholder="Browser access"
+            allowClear
+            style={{ width: 155 }}
+            value={browserFilter}
+            onChange={resetPage(setBrowserFilter)}
+            options={[
+              { label: 'Browser enabled', value: true },
+              { label: 'Browser disabled', value: false },
             ]}
           />
           <Select

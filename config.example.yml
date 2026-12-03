@@ -330,6 +330,11 @@ ingress:
   # How long the waiting page polls before showing an error.
   autoRestartTimeoutSeconds: 120
 
+# To admit sandboxes created with browserEnabled: true, set this to the
+# protected image built from browser/Dockerfile and admit it under docker.images.
+browser:
+  image: ${OPERATOR_WORKSPACE_BROWSER_IMAGE:-}
+
 mcp:
   enabled: true
 

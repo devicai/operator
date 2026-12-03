@@ -17,6 +17,7 @@ import { ApiTags, ApiOperation, ApiConsumes, ApiQuery } from '@nestjs/swagger';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { tmpdir } from 'os';
+import { pipeline } from 'node:stream/promises';
 import type { Response } from 'express';
 import { SandboxesService } from './sandboxes.service';
 import { CreateSandboxDto } from './dto/create-sandbox.dto';
@@ -72,6 +73,7 @@ export class SandboxesController {
     type: Boolean,
     description: 'true → only pods still idle in the pool.',
   })
+  @ApiQuery({ name: 'browserEnabled', required: false, type: Boolean })
   @ApiQuery({ name: 'sortBy', required: false, enum: ['activity', 'created'] })
   findAll(
     @Req() req: any,
@@ -82,6 +84,7 @@ export class SandboxesController {
     @Query('fromHotPool') fromHotPool?: string,
     @Query('hotReserved') hotReserved?: string,
     @Query('sortBy') sortBy?: 'activity' | 'created',
+    @Query('browserEnabled') browserEnabled?: string,
   ) {
     return this.service.findAll(req.extensionScope ?? {}, {
       limit: limit ? Number(limit) : undefined,
@@ -90,6 +93,7 @@ export class SandboxesController {
       snapshotId,
       fromHotPool: parseBoolQuery(fromHotPool),
       hotReserved: parseBoolQuery(hotReserved),
+      browserEnabled: parseBoolQuery(browserEnabled),
       sortBy: sortBy === 'created' ? 'created' : 'activity',
     });
   }
@@ -140,6 +144,63 @@ export class SandboxesController {
       return { error: `No sandbox found for binding ${bindingId}` };
     }
     return this.service.runCommand(sandbox.sandboxId, dto, scope);
+  }
+
+  @Post(':id/browser/stream')
+  @HttpCode(200)
+  async browserStream(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: any,
+    @Res() res: Response,
+  ) {
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    const stream = await this.service.browserStream(
+      id,
+      body,
+      req.extensionScope ?? {},
+      controller.signal,
+      req.headers['x-operator-browser-control'],
+    );
+    if (controller.signal.aborted) {
+      stream.destroy();
+      return;
+    }
+    res.set({
+      'Content-Type': 'application/x-ndjson',
+      'Cache-Control': 'private, no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+    try {
+      await pipeline(stream, res, { signal: controller.signal });
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      controller.abort();
+    }
+  }
+
+  @Post(':id/browser/control')
+  @HttpCode(200)
+  browserControl(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Req() req: any,
+  ) {
+    return this.service.browserControl(
+      id,
+      body,
+      req.extensionScope ?? {},
+      req.headers['x-operator-browser-control'],
+    );
+  }
+
+  @Post(':id/browser')
+  @HttpCode(200)
+  browser(@Param('id') id: string, @Body() body: unknown, @Req() req: any) {
+    return this.service.browser(id, body, req.extensionScope ?? {});
   }
 
   @Post(':id/command')

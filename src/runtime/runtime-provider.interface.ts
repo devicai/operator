@@ -1,3 +1,8 @@
+import type {
+  BrowserControlRequest,
+  BrowserRequest,
+  BrowserStreamRequest,
+} from '../sandboxes/browser-request';
 /**
  * Abstraction over the underlying sandbox runtime.
  *
@@ -9,6 +14,7 @@
  */
 
 export interface RuntimeSandboxConfig {
+  browserEnabled?: boolean;
   name: string;
   image: string;
   workdir: string;
@@ -166,6 +172,13 @@ export type RuntimeStatus = 'running' | 'stopped' | 'unknown';
  */
 export interface RuntimeSandbox {
   readonly name: string;
+  browserStream?(
+    request: BrowserStreamRequest,
+    signal: AbortSignal,
+  ): Promise<import('stream').Readable>;
+  browser?(
+    request: BrowserRequest | BrowserControlRequest,
+  ): Promise<Record<string, any>>;
 
   /** One-shot command. Resolves with full stdout/stderr/exitCode. */
   exec(command: string): Promise<ExecResult>;

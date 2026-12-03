@@ -10,6 +10,7 @@ export type SandboxStatus =
   | 'recovery_stopping';
 
 export interface SandboxDto {
+  browserEnabled?: boolean;
   _id: string;
   sandboxId: string;
   name: string;
@@ -90,6 +91,7 @@ export interface CreateSandboxProfileDto {
 export interface UpdateSandboxProfileDto extends Partial<CreateSandboxProfileDto> {}
 
 export interface CreateSandboxDto {
+  browserEnabled?: boolean;
   profileId?: string;
   bindingId?: string;
   image?: string;
@@ -112,6 +114,7 @@ export interface CommandResult {
 }
 
 export interface SandboxStatusResult {
+  browserEnabled?: boolean;
   sandboxId: string;
   status: SandboxStatus;
   image: string;

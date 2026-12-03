@@ -22,11 +22,26 @@ const SANDBOX_ID_PARAM: McpToolParameter = {
 
 export const AVAILABLE_MCP_TOOLS: AvailableMcpTool[] = [
   {
+    name: 'browser',
+    description:
+      'Browse and transfer workspace files using the protected Chromium process.',
+    writeAccess: true,
+    parameters: [
+      {
+        name: 'op',
+        type: 'string',
+        required: true,
+        description: 'Browser operation',
+      },
+    ],
+  },
+  {
     name: 'create_sandbox',
     description:
       'Create a new sandbox environment or reuse an existing one. Without arguments returns the session-bound sandbox if one already exists; pass a bindingId for cross-session resolution or force=true to always allocate a fresh sandbox. Hot pool is used by default when no incompatible override (image/profileId) is present — pass useHotPool=false to skip it.',
     writeAccess: true,
     parameters: [
+      { name: 'browserEnabled', type: 'boolean', required: false, description: 'Prepare isolated Chromium navigation (default false)' },
       { name: 'profileId', type: 'string', required: false, description: 'Sandbox profile ID for preconfigured settings' },
       { name: 'bindingId', type: 'string', required: false, description: 'External binding ID for implicit resolution' },
       { name: 'image', type: 'string', required: false, description: 'Docker image (default: node:24)' },

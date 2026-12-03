@@ -14,6 +14,8 @@ export interface ModuleConfig {
   hotPool?: HotPoolConfig;
   ingress?: IngressConfig;
   snapshots?: SnapshotsConfig;
+  /** Trusted Operator browser image, selected by the host. */
+  browser?: { image: string };
   uploads?: UploadsConfig;
 }
 

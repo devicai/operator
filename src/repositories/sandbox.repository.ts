@@ -56,6 +56,7 @@ export class SandboxRepository extends BaseRepository<SandboxDocument> {
   async atomicClaimHot(
     snapshotId: string,
     update: {
+      terminalOnly?: boolean;
       bindingId?: string;
       ttlSeconds: number;
       maxTtlSeconds: number;
@@ -86,6 +87,7 @@ export class SandboxRepository extends BaseRepository<SandboxDocument> {
       .findOneAndUpdate(
         {
           hotReserved: true,
+          ...(update.terminalOnly && { browserEnabled: { $ne: true } }),
           status: SandboxStatus.RUNNING,
           'metadata.hotPoolSnapshotId': snapshotId,
         },
@@ -302,6 +304,7 @@ export class SandboxRepository extends BaseRepository<SandboxDocument> {
           { $match: scopedFilter },
           {
             $addFields: {
+              browserEnabled: { $ifNull: ['$browserEnabled', false] },
               activityAt: {
                 $ifNull: [
                   '$claimedAt',

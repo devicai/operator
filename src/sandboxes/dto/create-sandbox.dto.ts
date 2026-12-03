@@ -2,6 +2,15 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsString, IsOptional, IsNumber, IsObject, Min, Max } from 'class-validator';
 
 export class CreateSandboxDto {
+  @ApiPropertyOptional({
+    default: false,
+    description:
+      'Prepare isolated Chromium. Its process starts on first browser use.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  browserEnabled?: boolean;
+
   @ApiPropertyOptional({ description: 'Sandbox profile ID to use as base configuration' })
   @IsOptional()
   @IsString()
