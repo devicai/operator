@@ -563,6 +563,16 @@ async function test() {
     console.log(
       'Verified link and element cursor coordinates, in-place takeover and resume without navigation.',
     );
+    await use('navigate', { url: fixture });
+    const routineSite = await privCall(sandboxId, sid, 'seal_current_site', {
+      origin: new URL(fixture).origin,
+      key: vaultKey,
+      includeLocalStorage: true,
+    });
+    assert.equal(routineSite.records.length, 2);
+    assert(routineSite.localStorageIncluded);
+    assert(!stringify(routineSite).includes(storageValue));
+    assert(!stringify(routineSite).includes(cookie));
     const snap = await direct('snapshots', {
       sandboxId,
       scope: 'full',

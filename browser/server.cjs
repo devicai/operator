@@ -329,6 +329,27 @@ async function handle({ op, args = {} }) {
     await profiles.restore(page, args.key, args.records);
     return { restored: true };
   }
+  if (op === 'seal_site' || op === 'seal_current_site') {
+    // The design tool can seal only the visible site's data outside human control.
+    // The manual save uses the origin pinned by the owner during private sign-in.
+    if (
+      op === 'seal_site'
+        ? !manualOwner || args.owner !== manualOwner
+        : !!manualOwner
+    )
+      return { error: 'BROWSER_UNDER_MANUAL_CONTROL' };
+    const origin =
+      op === 'seal_site' ? manualOrigin : profiles.originOf(args.origin);
+    return {
+      records: await profiles.save(
+        page,
+        args.key,
+        origin,
+        args.includeLocalStorage === true,
+      ),
+      ...(args.includeLocalStorage === true && { localStorageIncluded: true }),
+    };
+  }
   if (manualOwner) {
     if (args.owner !== manualOwner)
       return { error: 'BROWSER_UNDER_MANUAL_CONTROL' };
@@ -348,18 +369,6 @@ async function handle({ op, args = {} }) {
       manualOrigin = undefined;
       return { released: true };
     }
-    if (op === 'seal_site')
-      return {
-        records: await profiles.save(
-          page,
-          args.key,
-          manualOrigin,
-          args.includeLocalStorage === true,
-        ),
-        ...(args.includeLocalStorage === true && {
-          localStorageIncluded: true,
-        }),
-      };
     if (op !== 'private_action') throw Error('Invalid manual action');
     if (args.type === 'navigate') {
       const origin = profiles.originOf(args.url);

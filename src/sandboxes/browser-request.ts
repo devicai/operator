@@ -146,6 +146,9 @@ const controlArgs = {
   seal_site: z
     .object({ owner, key, includeLocalStorage: z.boolean().optional() })
     .strict(),
+  seal_current_site: z
+    .object({ origin: https, key, includeLocalStorage: z.boolean().optional() })
+    .strict(),
   restore_profile: z
     .object({ key, records: z.array(encrypted).max(1000) })
     .strict(),
@@ -166,6 +169,7 @@ export function browserControlRequest(value: unknown): BrowserControlRequest {
         'private_action',
         'release',
         'seal_site',
+        'seal_current_site',
         'restore_profile',
       ]),
       args: z.record(z.unknown()),
