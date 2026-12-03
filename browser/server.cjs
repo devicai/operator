@@ -5,15 +5,27 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const puppeteer = require('puppeteer');
 const profiles = require('./profile.cjs');
+const { captureViewport } = require('./viewport-capture.cjs');
 const { agentTarget } = require('./agent-cursor.cjs');
 const { detectedFields, fillField } = require('./private-fields.cjs');
 let manualOwner, manualOrigin;
 const viewers = new Map();
 let streaming = false;
 let switching = false;
+let liveCapture;
+function stopCapture() {
+  const capture = liveCapture;
+  liveCapture = undefined;
+  if (capture)
+    void capture.then(
+      (view) => view.close(),
+      () => {},
+    );
+}
 function stopStreams() {
   for (const res of viewers.keys()) res.end();
   viewers.clear();
+  stopCapture();
 }
 function subscribe(args, res) {
   if (
@@ -31,7 +43,10 @@ function subscribe(args, res) {
   res.setHeader('content-type', 'application/x-ndjson');
   res.flushHeaders();
   viewers.set(res, { next: 0, interval: 1000 / args.fps, metadata: 0 });
-  res.once('close', () => viewers.delete(res));
+  res.once('close', () => {
+    viewers.delete(res);
+    if (!viewers.size) stopCapture();
+  });
   if (!streaming) void broadcast();
 }
 async function broadcast() {
@@ -44,9 +59,18 @@ async function broadcast() {
       );
       if (ready.length) {
         const currentPage = page;
-        const screenshot = ready.some(([, viewer]) => !viewer.targetFrame)
-          ? await screen()
-          : undefined;
+        let screenshot;
+        if (ready.some(([, viewer]) => !viewer.targetFrame)) {
+          const capture = (liveCapture ??= captureViewport(currentPage));
+          try {
+            const view = await capture;
+            if (liveCapture !== capture) continue;
+            screenshot = view.image();
+          } catch (error) {
+            if (liveCapture !== capture) continue;
+            throw error;
+          }
+        }
         const withFields =
           manualOwner && ready.some(([, v]) => v.metadata <= now);
         const fields = withFields
@@ -175,8 +199,15 @@ async function observed() {
     screenshot: await screen(),
   };
 }
-function screen() {
-  return page.screenshot({ type: 'jpeg', quality: 68, encoding: 'base64' });
+async function screen() {
+  // A one-shot observation needs a fresh frame after its action. A separate
+  // capture also keeps private images out of public observations and replays.
+  const view = await captureViewport(page);
+  try {
+    return view.image();
+  } finally {
+    await view.close();
+  }
 }
 function element(ref) {
   if (!Number.isInteger(ref) || !refs.some((e) => e.ref === ref))

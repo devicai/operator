@@ -108,6 +108,13 @@ async function test() {
             document.querySelector('[aria-label]').oninput=(e)=>e.target.setAttribute('aria-label','Edited draft');</script>`);
         return;
       }
+      if (req.url === '/login-redirect') {
+        res.setHeader('content-type', 'text/html');
+        res.end(
+          '<body style="background:#569">Opening sign-in<script>setTimeout(() => location.replace("/credentials"), 1500)</script>',
+        );
+        return;
+      }
       if (req.url === '/credentials') {
         res.setHeader('content-type', 'text/html');
         res.end(`<label for="account">Work email</label><input id="account" type="email">
@@ -435,10 +442,34 @@ async function test() {
     assert(parse((await refused.next()).value).error);
     const priv = (args) =>
       privCall(sandboxId, sid, 'private_action', { owner, ...args });
-    const form = await priv({
+    const opening = await priv({
       type: 'navigate',
-      url: new URL('/credentials', fixture).href,
+      url: new URL('/login-redirect', fixture).href,
     });
+    const privateStream = await readStream({ owner, fps: 5 });
+    let form;
+    let updatedImage = false;
+    while (!updatedImage) {
+      const { value, done } = await privateStream.next();
+      if (done) break;
+      const packet = parse(value);
+      if (
+        packet.fields &&
+        packet.url === new URL('/credentials', fixture).href
+      ) {
+        form = packet;
+      }
+      if (
+        form &&
+        packet.screenshot &&
+        packet.screenshot !== opening.screenshot
+      ) {
+        updatedImage = true;
+      }
+    }
+    assert(updatedImage, 'the private screen shows the redirected login page');
+    const current = await privCall(sandboxId, sid, 'private_frame', { owner });
+    assert.deepEqual(current.fields, form.fields);
     assert.deepEqual(
       form.fields.map((f) => [f.label, f.type]),
       [
@@ -447,10 +478,6 @@ async function test() {
       ],
     );
     const [email, password] = form.fields;
-    const privateStream = await readStream({ owner, fps: 5 });
-    const meta = parse((await privateStream.next()).value);
-    assert.deepEqual(meta.fields, form.fields);
-    assert(parse((await privateStream.next()).value).screenshot);
     await priv({ type: 'fill', field: email.id, text: 'user@example.test' });
     const next = await priv({
       type: 'fill',
