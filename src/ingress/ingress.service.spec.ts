@@ -17,7 +17,12 @@ describe('IngressService', () => {
   /** Sandboxes that were already published when the process started. */
   const published: any[] = [];
   const sandboxRepo = {
-    findPublished: jest.fn(async () => published),
+    findPublished: jest.fn(async (filter: { snapshotId?: string } = {}) =>
+      published.filter(
+        (s) => !filter.snapshotId || s.snapshotId === filter.snapshotId,
+      ),
+    ),
+    updateById: jest.fn(async () => {}),
   };
   const registryStore = new Map<string, IngressEntry>();
   const registry: Pick<IngressRegistry, 'publish' | 'unpublish' | 'extendTtl' | 'lookup'> = {
@@ -321,6 +326,66 @@ describe('IngressService', () => {
   // an older sandbox expired, its unpublish deleted the route its younger
   // sibling was serving, and the next visit — finding no route — restored a
   // third sandbox.
+  // A slug handed from one snapshot to another (an Environment re-baked in
+  // Devic) must take the live route with it, or the address keeps answering
+  // from the replaced snapshot's sandbox until that one dies.
+  describe('when a snapshot changes subdomain', () => {
+    it('moves its running sandbox off the subdomain it gave up', async () => {
+      snapshots.set('OldSnap', { snapshotId: 'OldSnap' }); // slug just released
+      published.push({
+        _id: 'doc1',
+        sandboxId: 'VisitorBox',
+        name: 'sandbox-VisitorBox',
+        snapshotId: 'OldSnap',
+        subdomain: 'cps-demo',
+      });
+      registryStore.set('cps-demo', {
+        sandboxId: 'VisitorBox',
+        upstreamHost: '10.0.0.9',
+        upstreamPort: 80,
+      });
+      runtime.getAddress.mockResolvedValue({ host: '10.0.0.9', port: 80 });
+
+      const moved = await service.republishSnapshot('OldSnap');
+
+      expect(moved).toBe(1);
+      expect(registryStore.has('cps-demo')).toBe(false);
+      expect(registryStore.get('oldsnap')?.sandboxId).toBe('VisitorBox');
+      expect(sandboxRepo.updateById).toHaveBeenCalledWith(
+        'doc1',
+        { $set: expect.objectContaining({ subdomain: 'oldsnap' }) },
+        {},
+      );
+    });
+
+    it('only touches the sandboxes of that snapshot', async () => {
+      snapshots.set('Mine', { snapshotId: 'Mine', slug: 'new-name' });
+      published.push(
+        { _id: 'a', sandboxId: 'MineBox', name: 'sandbox-MineBox', snapshotId: 'Mine', subdomain: 'old-name' },
+        { _id: 'b', sandboxId: 'OtherBox', name: 'sandbox-OtherBox', snapshotId: 'Other', subdomain: 'other' },
+      );
+      runtime.getAddress.mockResolvedValue({ host: '10.0.0.2', port: 80 });
+
+      await service.republishSnapshot('Mine');
+
+      expect(registry.publish).toHaveBeenCalledTimes(1);
+      expect(registryStore.get('new-name')?.sandboxId).toBe('MineBox');
+    });
+
+    it('keeps going when one sandbox cannot be moved', async () => {
+      snapshots.set('S', { snapshotId: 'S', slug: 'next' });
+      published.push(
+        { _id: 'a', sandboxId: 'Gone', name: 'sandbox-Gone', snapshotId: 'S', subdomain: 'prev' },
+        { _id: 'b', sandboxId: 'Alive', name: 'sandbox-Alive', snapshotId: 'S', subdomain: 'prev' },
+      );
+      runtime.getAddress
+        .mockRejectedValueOnce(new Error('no such container'))
+        .mockResolvedValue({ host: '10.0.0.3', port: 80 });
+
+      await expect(service.republishSnapshot('S')).resolves.toBe(1);
+    });
+  });
+
   describe('releasing a shared subdomain', () => {
     it('does not take down a route another sandbox has taken over', async () => {
       runtime.getAddress.mockResolvedValue({ host: '172.21.0.2', port: 80 });

@@ -196,11 +196,14 @@ export class SandboxRepository extends BaseRepository<SandboxDocument> {
    * them reachable again: the network attachment that carries traffic to them
    * belongs to this container and does not survive its restart.
    */
-  async findPublished(): Promise<SandboxDocument[]> {
+  async findPublished(
+    filter: { snapshotId?: string } = {},
+  ): Promise<SandboxDocument[]> {
     return this.model
       .find({
         status: SandboxStatus.RUNNING,
         subdomain: { $exists: true, $ne: null },
+        ...(filter.snapshotId ? { snapshotId: filter.snapshotId } : {}),
       })
       .exec() as Promise<SandboxDocument[]>;
   }
