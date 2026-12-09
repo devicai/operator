@@ -94,6 +94,44 @@ export class IngressService implements OnModuleInit {
     );
   }
 
+  /**
+   * Move the live routes of a snapshot's running sandboxes to the subdomain
+   * the snapshot now has.
+   *
+   * A route lives in the registry, not on the snapshot, so changing the slug
+   * alone leaves every sandbox already serving it on the old subdomain until it
+   * dies. When the slug is handed from one snapshot to another — what Devic
+   * does when it re-bakes an Environment — that meant the address kept serving
+   * the replaced snapshot for as long as a visit kept its sandbox alive, and
+   * the new snapshot could not be reached at all. `publish` drops the old
+   * route when the subdomain changes, so republishing is the whole move.
+   *
+   * Best-effort per sandbox; returns how many were moved.
+   */
+  async republishSnapshot(snapshotId: string): Promise<number> {
+    if (!this.isEnabled()) return 0;
+    const sandboxes = await this.sandboxRepo.findPublished({ snapshotId });
+    let moved = 0;
+    for (const sandbox of sandboxes) {
+      try {
+        const result = await this.publish(sandbox);
+        if (!result) continue;
+        await this.sandboxRepo.updateById(
+          sandbox._id.toString(),
+          { $set: result },
+          {},
+        );
+        moved += 1;
+      } catch (err) {
+        this.logger.warn(
+          `Could not move sandbox ${sandbox.sandboxId} to the new subdomain ` +
+            `of snapshot ${snapshotId}: ${(err as Error).message}`,
+        );
+      }
+    }
+    return moved;
+  }
+
   /** Whether the ingress feature is enabled in the loaded config. */
   isEnabled(): boolean {
     return Boolean(this.config.ingress?.enabled);

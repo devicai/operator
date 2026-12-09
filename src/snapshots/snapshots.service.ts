@@ -1097,11 +1097,11 @@ export class SnapshotsService implements OnModuleInit {
    * revives it. Both are metadata about how the snapshot is served, so nothing
    * here touches the artifact or any running sandbox.
    *
-   * A slug change only takes effect on the NEXT publish. A sandbox already
-   * serving this snapshot keeps answering on the old subdomain until it is
-   * republished, because the live route lives in Redis and rewriting it here
-   * would need the sandbox's upstream address, which is the ingress's business
-   * and not this service's.
+   * A slug change also moves the live routes: a sandbox already serving this
+   * snapshot is republished under the new subdomain (the ingress owns the
+   * route and the upstream address, so it does the move). Without that, a
+   * released slug kept answering from the old sandbox until it died, and the
+   * snapshot that took the slug over could not be reached.
    */
   async update(
     id: string,
@@ -1157,6 +1157,26 @@ export class SnapshotsService implements OnModuleInit {
         });
       }
       throw err;
+    }
+
+    const slugChanged =
+      dto.slug !== undefined && (set.slug ?? null) !== (doc.slug ?? null);
+    if (slugChanged && this.ingressService) {
+      const moved = await this.ingressService
+        .republishSnapshot(doc.snapshotId)
+        .catch((err) => {
+          this.logger.warn(
+            `Could not move the routes of snapshot ${doc.snapshotId} to its ` +
+              `new subdomain: ${(err as Error).message}`,
+          );
+          return 0;
+        });
+      if (moved) {
+        this.logger.log(
+          `Moved ${moved} running sandbox(es) of snapshot ${doc.snapshotId} ` +
+            `to subdomain ${set.slug ?? '(derived)'}`,
+        );
+      }
     }
 
     return this.findById(id, scope);
