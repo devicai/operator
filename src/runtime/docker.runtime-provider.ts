@@ -392,7 +392,10 @@ export class DockerRuntimeProvider implements RuntimeProvider {
    * its internal setup before the walk.
    */
   private async buildBaseManifest(image: string): Promise<Map<string, number>> {
-    const cmd = `sleep 8; ${buildManifestFindCommand()}`;
+    // GNU find replaces non-ASCII bytes with '?' when stdout is a terminal.
+    // The live manifest uses a pipe. Give find the same output mode here,
+    // before Docker's TTY collects the log, to preserve identical path bytes.
+    const cmd = `sleep 8; ${buildManifestFindCommand()} | cat`;
     const container = await this.docker.createContainer({
       Image: image,
       Entrypoint: ['sh', '-c'],

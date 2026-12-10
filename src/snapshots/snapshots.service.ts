@@ -2407,12 +2407,16 @@ export class SnapshotsService implements OnModuleInit {
       `if [ "$(id -u)" = 0 ] || ! tar --version 2>/dev/null | grep -q 'GNU tar'; then exec ${tar}; fi`,
       'dirs=$(mktemp)',
       `trap 'rm -f "$dirs"' EXIT`,
-      `tar -tf ${sh(archive)} | while IFS= read -r entry; do`,
+      `tar --quoting-style=literal -tf ${sh(archive)} | while IFS= read -r entry; do`,
       '  case "$entry" in */) dir=${entry%/};',
       `    if [ -d "$dir" ] && [ ! -O "$dir" ]; then printf '%s\\n' "$dir"; fi ;;`,
       '  esac',
       'done > "$dirs"',
-      `${tar} --no-recursion --anchored --no-wildcards --exclude-from="$dirs"`,
+      'set -- --no-recursion --anchored --no-wildcards --exclude-from="$dirs"',
+      // Older Sysbox captures can contain unchanged, read-only base files.
+      // Accept an extraction error only when GNU tar verifies every member
+      // against the resulting filesystem, including regular file contents.
+      `${tar} "$@" || tar -df ${sh(archive)} "$@"`,
       ')',
     ].join('\n');
   }

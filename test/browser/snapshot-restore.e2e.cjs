@@ -126,6 +126,14 @@ async function main() {
         encoding: 'utf8',
       });
       assert.doesNotMatch(members, /(^|\/)run\/devic-browser(\/|$)/m);
+      if (scope === 'full') {
+        // A TTY used to mangle accented baseline filenames, making unchanged
+        // certificate files appear in a Sysbox diff.
+        assert.doesNotMatch(
+          members,
+          /^(?:\.\/)?(?:etc\/ssl\/certs|usr\/share\/ca-certificates)\//m,
+        );
+      }
       const route = 'snapshots/' + snap.snapshotId + '/restore';
       // Corrupt only the fixture just created inside this disposable Operator.
       const original = await fs.readFile(snap.snapshotPath);
@@ -147,6 +155,26 @@ async function main() {
         assert.equal(saved.ownerSandboxId, undefined);
       } finally {
         await fs.writeFile(snap.snapshotPath, original);
+      }
+      if (scope === 'full') {
+        // A legacy full archive may already contain an unchanged read-only
+        // file from the base image. Check that it restores alongside user data.
+        const encoded = await command(
+          source.sandboxId,
+          'echo previous > /workspace/legacy-marker && tar -C / -czf - etc/debian_version workspace/legacy-marker | base64 -w0',
+        );
+        try {
+          await fs.writeFile(snap.snapshotPath, Buffer.from(encoded, 'base64'));
+          const legacy = await post(route, { linked: false });
+          boxes.add(legacy.sandboxId);
+          assert.equal(
+            await command(legacy.sandboxId, 'cat /workspace/legacy-marker'),
+            'previous',
+          );
+          await stop(legacy.sandboxId);
+        } finally {
+          await fs.writeFile(snap.snapshotPath, original);
+        }
       }
       const restored = await post(route, { linked: true });
       boxes.add(restored.sandboxId);
