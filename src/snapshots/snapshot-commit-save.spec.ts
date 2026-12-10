@@ -93,6 +93,12 @@ const setOf = (updates: any[], key: string) =>
   updates.find((u) => key in u);
 
 describe('persistByCommit', () => {
+  it('keeps the portable archive current for browser-enabled snapshots', async () => {
+    const { run, commit } = makeService({ snapshot: { browserEnabled: true } });
+    expect(await run()).toBeNull();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
   it('publishes the image and the version it describes in one write', async () => {
     const { run, updates, commit } = makeService();
 

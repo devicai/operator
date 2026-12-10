@@ -339,7 +339,7 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
     snapshot: SnapshotDocument,
     opts: { keepUsable?: boolean } = {},
   ): Promise<void> {
-    if (!this.isEnabled()) return;
+    if (snapshot.browserEnabled || !this.isEnabled()) return;
     if (!this.applyTarball) {
       this.logger.warn('No tarball applier registered; skipping image build');
       return;

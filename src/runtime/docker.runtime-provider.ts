@@ -6,7 +6,7 @@ import type {
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import Docker from 'dockerode';
-import * as tar from 'tar-stream';
+import { pipeline } from 'stream/promises';
 import { PassThrough, Readable } from 'stream';
 import {
   createReadStream,
@@ -17,7 +17,7 @@ import {
   statSync,
   unlinkSync,
 } from 'fs';
-import { basename, dirname, isAbsolute, resolve } from 'path';
+import { dirname, isAbsolute, resolve } from 'path';
 import { CONFIG } from '../config/config.loader';
 import { DockerHardeningConfig, ModuleConfig } from '../config/config.types';
 import { isImageAllowed } from './admission.util';
@@ -392,7 +392,10 @@ export class DockerRuntimeProvider implements RuntimeProvider {
    * its internal setup before the walk.
    */
   private async buildBaseManifest(image: string): Promise<Map<string, number>> {
-    const cmd = `sleep 8; ${buildManifestFindCommand()}`;
+    // GNU find replaces non-ASCII bytes with '?' when stdout is a terminal.
+    // The live manifest uses a pipe. Give find the same output mode here,
+    // before Docker's TTY collects the log, to preserve identical path bytes.
+    const cmd = `sleep 8; ${buildManifestFindCommand()} | cat`;
     const container = await this.docker.createContainer({
       Image: image,
       Entrypoint: ['sh', '-c'],
@@ -1159,9 +1162,13 @@ class DockerSandbox implements RuntimeSandbox {
    */
   private async execRaw(
     command: string,
-    opts: { input?: Buffer; browserOptions?: Docker.ExecCreateOptions } = {},
+    opts: {
+      input?: Buffer;
+      inputFile?: string;
+      browserOptions?: Docker.ExecCreateOptions;
+    } = {},
   ): Promise<{ code: number; stdout: Buffer; stderr: Buffer }> {
-    const withStdin = opts.input !== undefined;
+    const withStdin = opts.input !== undefined || opts.inputFile !== undefined;
     const exec = await this.container.exec({
       ...(opts.browserOptions || { Cmd: ['/bin/sh', '-c', command] }),
       AttachStdin: withStdin,
@@ -1179,22 +1186,26 @@ class DockerSandbox implements RuntimeSandbox {
     stdoutStream.on('data', (c: Buffer) => stdoutChunks.push(c));
     stderrStream.on('data', (c: Buffer) => stderrChunks.push(c));
 
-    this.container.modem.demuxStream(stream, stdoutStream, stderrStream);
-
-    // Feed stdin (if any) and half-close our write side so the command sees EOF.
-    // `.end()` only closes the writable half of the hijacked socket; stdout keeps
-    // streaming back until the daemon closes it when the exec exits.
-    if (withStdin) {
-      stream.write(opts.input);
-      stream.end();
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      const done = () => resolve();
-      stream.once('end', done);
-      stream.once('close', done);
+    const completed = new Promise<void>((resolve, reject) => {
+      stream.once('end', resolve);
+      stream.once('close', resolve);
       stream.once('error', reject);
     });
+    this.container.modem.demuxStream(stream, stdoutStream, stderrStream);
+    if (opts.inputFile !== undefined) {
+      // Feed the hijacked socket with backpressure, then half-close stdin.
+      // Its readable half stays open until the command reports its result.
+      await Promise.all([
+        completed,
+        pipeline(createReadStream(opts.inputFile), stream),
+      ]);
+    } else {
+      if (opts.input !== undefined) {
+        stream.write(opts.input);
+        stream.end();
+      }
+      await completed;
+    }
 
     const inspect = await exec.inspect();
     const stdout = Buffer.concat(stdoutChunks);
@@ -1205,7 +1216,7 @@ class DockerSandbox implements RuntimeSandbox {
     // leaves `ExitCode` null. Reading that as 0 would be worse than a crash —
     // readFile() would hand back the runtime's error text AS THE FILE, and a
     // snapshot would happily store it. Fail loudly instead.
-    if (!inspect.Running && inspect.ExitCode === null) {
+    if (inspect.ExitCode === null) {
       const reason =
         [stderr.toString('utf-8'), stdout.toString('utf-8')]
           .map((s) => s.trim())
@@ -1519,33 +1530,27 @@ class DockerSandbox implements RuntimeSandbox {
   }
 
   async copyFromHost(hostPath: string, guestPath: string): Promise<void> {
-    const dir = dirname(guestPath) || '/';
-    const name = basename(guestPath);
-    await this.exec(`mkdir -p ${shellEscape(dir)}`);
-
-    const stat = statSync(hostPath);
-    const pack = tar.pack();
-    const entry = pack.entry({
-      name,
-      size: stat.size,
-      mode: stat.mode & 0o777,
-    });
-
-    // Stream the file into the tar entry and finalize the pack once it's fully
-    // written. CRITICAL: putArchive must consume `pack` *concurrently* with this
-    // pipe — do NOT await the entry's 'finish' before handing the pack over.
-    // `pack` is a readable stream with a ~16 KB internal buffer; with no consumer
-    // yet, piping any file larger than that fills the buffer, backpressure pauses
-    // the read, the entry never emits 'finish', and the copy deadlocks forever.
-    // That deadlock is exactly what hung snapshot restores: restoreFull() pushes
-    // the (multi-MB) snapshot tarball in via copyFromHost, so every real-sized
-    // snapshot got stuck here (only sub-16 KB ones ever completed).
-    const source = createReadStream(hostPath);
-    source.on('error', (err) => entry.destroy(err));
-    entry.on('finish', () => pack.finalize());
-    source.pipe(entry);
-
-    await this.container.putArchive(pack as any, { path: dir });
+    // Sysbox exposes a different mount namespace to Docker's archive API.
+    // Stage and rename as the terminal user, publishing only a complete file.
+    const { mode, size } = statSync(hostPath);
+    const dir = shellEscape(dirname(guestPath));
+    const dest = shellEscape(guestPath);
+    const command = [
+      'set -e',
+      `mkdir -p ${dir}`,
+      `tmp=$(mktemp ${dir}/.devic-runtime-upload-XXXXXX)`,
+      `trap 'rm -f "$tmp"' EXIT`,
+      'cat > "$tmp"',
+      `[ "$(wc -c < "$tmp")" -eq ${size} ]`,
+      `chmod ${(mode & 0o777).toString(8)} "$tmp"`,
+      `[ ! -d ${dest} ] && mv -f "$tmp" ${dest}`,
+    ].join('\n');
+    const { code, stderr } = await this.execRaw(command, { inputFile: hostPath });
+    if (code !== 0) {
+      throw new Error(
+        `copyFromHost ${guestPath} failed (exit ${code}): ${stderr.toString('utf8').trim()}`,
+      );
+    }
   }
 
   async detach(): Promise<void> {

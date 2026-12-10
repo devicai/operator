@@ -808,6 +808,12 @@ export class SnapshotsService implements OnModuleInit {
     ) {
       throw new BadRequestException('ISOLATED_BROWSER_IMAGE_REQUIRED');
     }
+    if (snapshot.browserEnabled && this.imageService.tarballLag(snapshot) > 0) {
+      throw new ConflictException({
+        code: 'SNAPSHOT_TARBALL_BEHIND',
+        message: 'The browser snapshot is waiting for its latest portable archive.',
+      });
+    }
     const restoreMemoryMib = snapshot.browserEnabled
       ? Math.max(dto.memoryMib ?? snapshot.memoryMib, 512)
       : (dto.memoryMib ?? snapshot.memoryMib);
@@ -884,6 +890,8 @@ export class SnapshotsService implements OnModuleInit {
     // version, which turns the restore into a plain container create. Checked
     // per restore rather than cached: the image may have been evicted to keep
     // the cache under its cap, or pruned out of band.
+    let allocatingRuntime = false;
+    let sandbox: RuntimeSandbox;
     try {
       if (isLinked) {
         // The document already exists: a crash after reservation cannot leave
@@ -912,7 +920,8 @@ export class SnapshotsService implements OnModuleInit {
       const fromImage =
         !snapshot.browserEnabled &&
         (await this.imageService.isUsable(snapshot));
-      const sandbox = await this.runtime.create({
+      allocatingRuntime = true;
+      sandbox = await this.runtime.create({
         name: containerName,
         image: fromImage ? snapshot.imageRef! : snapshot.image,
         browserEnabled: !!snapshot.browserEnabled,
@@ -969,36 +978,57 @@ export class SnapshotsService implements OnModuleInit {
           (fromImage ? ' (image)' : ' (tarball)'),
       );
 
-      // Bring the snapshot's service back up.
-      //
-      // Deliberately here, AFTER the filesystem is in place, rather than
-      // relying on the container's entrypoint: a tarball restore starts the
-      // container and only then unpacks into it, so anything the snapshot
-      // changed about the boot path has already been skipped by the time it
-      // lands. Running it here is the only point that behaves the same whether
-      // the restore came from the image or the tarball.
-      await this.runStartCommand(sandbox, snapshot, sandboxId);
-
-      const updated = await this.sandboxRepo.findById(
-        (sandboxDoc as any)._id.toString(),
-        scope,
-      );
-      // Hot-reserve sandboxes stay unpublished until they are claimed — the
-      // claim path publishes them, and idle pool entries must not hold
-      // public subdomains.
-      if (options.hotReserved) return { sandbox: updated!, attached: false };
-      return {
-        sandbox: await this.publishIfEnabled(updated!, scope),
-        attached: false,
-      };
     } catch (err) {
+      if (allocatingRuntime) {
+        const cleanup = await Promise.allSettled([
+          this.runtime.remove(containerName),
+          this.registry.remove(sandboxId),
+        ]);
+        for (const result of cleanup) {
+          if (result.status === 'rejected') {
+            this.logger.error(
+              `Restore cleanup failed for ${sandboxId}: ${result.reason}`,
+            );
+          }
+        }
+      }
       await this.sandboxRepo.updateById(
         (sandboxDoc as any)._id.toString(),
         { $set: { status: SandboxStatus.FAILED } },
         scope,
       );
+      if (isLinked) {
+        await this.snapshotRepo.updateOne(
+          { snapshotId, ownerSandboxId: sandboxId } as any,
+          { $unset: { ownerSandboxId: '' } },
+          scope,
+        );
+      }
       throw err;
     }
+
+    // Bring the snapshot's service back up.
+    //
+    // Deliberately here, AFTER the filesystem is in place, rather than
+    // relying on the container's entrypoint: a tarball restore starts the
+    // container and only then unpacks into it, so anything the snapshot
+    // changed about the boot path has already been skipped by the time it
+    // lands. Running it here is the only point that behaves the same whether
+    // the restore came from the image or the tarball.
+    await this.runStartCommand(sandbox, snapshot, sandboxId);
+
+    const updated = await this.sandboxRepo.findById(
+      (sandboxDoc as any)._id.toString(),
+      scope,
+    );
+    // Hot-reserve sandboxes stay unpublished until they are claimed — the
+    // claim path publishes them, and idle pool entries must not hold
+    // public subdomains.
+    if (options.hotReserved) return { sandbox: updated!, attached: false };
+    return {
+      sandbox: await this.publishIfEnabled(updated!, scope),
+      attached: false,
+    };
   }
 
   /**
@@ -1711,7 +1741,7 @@ export class SnapshotsService implements OnModuleInit {
     startedAt: number,
     options: PersistOptions,
   ): Promise<SnapshotSaveOutcome | null> {
-    if (persistScope !== 'full') return null;
+    if (persistScope !== 'full' || snapshotDoc.browserEnabled) return null;
 
     const docId = (snapshotDoc as any)._id.toString();
 
@@ -2357,6 +2387,40 @@ export class SnapshotsService implements OnModuleInit {
     }
   }
 
+  private extractCommand(
+    archive: string,
+    destination: string,
+    flags: string,
+  ): string {
+    const tar = `tar ${flags} ${sh(archive)}`;
+
+    // GNU tar attempts to chmod even existing directories before restoring
+    // them. A protected sandbox can write children of /workspace but cannot
+    // change the root-owned directory itself. Exclude only the exact existing
+    // directory headers owned by another user; keep their archived children.
+    return [
+      '(',
+      'set -e',
+      `cd ${sh(destination)}`,
+      // Root can restore directory metadata directly. Minimal images may use
+      // BusyBox tar, which does not provide GNU's exact member exclusions.
+      `if [ "$(id -u)" = 0 ] || ! tar --version 2>/dev/null | grep -q 'GNU tar'; then exec ${tar}; fi`,
+      'dirs=$(mktemp)',
+      `trap 'rm -f "$dirs"' EXIT`,
+      `tar --quoting-style=literal -tf ${sh(archive)} | while IFS= read -r entry; do`,
+      '  case "$entry" in */) dir=${entry%/};',
+      `    if [ -d "$dir" ] && [ ! -O "$dir" ]; then printf '%s\\n' "$dir"; fi ;;`,
+      '  esac',
+      'done > "$dirs"',
+      'set -- --no-recursion --anchored --no-wildcards --exclude-from="$dirs"',
+      // Older Sysbox captures can contain unchanged, read-only base files.
+      // Accept an extraction error only when GNU tar verifies every member
+      // against the resulting filesystem, including regular file contents.
+      `${tar} "$@" || tar -df ${sh(archive)} "$@"`,
+      ')',
+    ].join('\n');
+  }
+
   /** Restore a workdir-only snapshot (legacy path): extract tar.gz into workdir. */
   private async restoreWorkdir(
     sandbox: RuntimeSandbox,
@@ -2368,11 +2432,11 @@ export class SnapshotsService implements OnModuleInit {
     await sandbox.copyFromHost(onDiskPath, guestTarPath);
 
     const extractResult = await sandbox.exec(
-      `tar xzf ${guestTarPath} -C ${workdir} && rm -f ${guestTarPath}`,
+      `${this.extractCommand(guestTarPath, workdir, '-xzf')} && rm -f ${sh(guestTarPath)}`,
     );
     if (extractResult.code !== 0) {
-      this.logger.warn(
-        `Snapshot restore extraction warning: ${extractResult.stderr}`,
+      throw new Error(
+        `Snapshot extraction failed: ${extractResult.stderr}`,
       );
     }
   }
@@ -2410,16 +2474,16 @@ export class SnapshotsService implements OnModuleInit {
         'set -u',
         'cd / || exit 90',
         `T=${sh(guestTarPath)}`,
-        `tar ${tarFlags} "$T"; rc=$?`,
+        `${this.extractCommand(guestTarPath, '/', tarFlags)}; rc=$?`,
         `rm -f "$T"`,
-        `if [ "$rc" -ge 2 ]; then echo "extract rc=$rc" >&2; fi`,
+        '[ "$rc" -eq 0 ] || exit "$rc"',
         deletesCmd,
         'echo OK',
       ].join('\n');
       const res = await sandbox.exec(script);
-      if (res.code >= 2) {
-        this.logger.warn(
-          `Full snapshot restore extraction warning: ${res.stderr}`,
+      if (res.code !== 0) {
+        throw new Error(
+          `Full snapshot extraction failed: ${res.stderr}`,
         );
       }
     };
@@ -2433,7 +2497,7 @@ export class SnapshotsService implements OnModuleInit {
     }
 
     // zstd: decompress host-side to a plain tar, then push + extract plain.
-    const rawHost = `${onDiskPath}.restoretar`;
+    const rawHost = `${onDiskPath}.${sandboxId}.restoretar`;
     try {
       await this.decompressFile(onDiskPath, rawHost, codec);
       const guestTarPath = `${workdir}/.devic-runtime-restore-${sandboxId}.tar`;
