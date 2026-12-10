@@ -1,4 +1,4 @@
-import { PassThrough } from 'stream';
+import { Duplex, PassThrough } from 'stream';
 import {
   existsSync,
   mkdtempSync,
@@ -847,19 +847,19 @@ describe('DockerRuntimeProvider', () => {
           stdout?: Buffer;
           stderr?: Buffer;
         };
-        const stream: any = {
-          write: (c: any) => {
-            stdin.push(Buffer.from(c));
-            return true;
+        const stream = new Duplex({
+          read() {},
+          write(chunk, _encoding, done) {
+            stdin.push(Buffer.from(chunk));
+            done();
           },
-          end: jest.fn(),
-          once: (e: string, cb: any) => {
-            if (e === 'end' || e === 'close') {
-              if (drainDelayMs) setTimeout(cb, drainDelayMs);
-              else setImmediate(cb);
-            }
+          final(done) {
+            stream.push(null);
+            done();
           },
-        };
+        });
+        stream.resume();
+        if (!opts.AttachStdin) setTimeout(() => stream.end(), drainDelayMs);
         return {
           start: jest.fn(async () => {
             // Resolve the command's result once (before demux/inspect run) so
@@ -987,6 +987,25 @@ describe('DockerRuntimeProvider', () => {
      * layer — every save of an image-restored snapshot 404'd on a tarball that
      * was sitting in the container, intact. These lock the exec path in.
      */
+    it('streams a multi-chunk binary upload as the container user', async () => {
+      const h = await buildFsSandbox(() => ({ code: 0 }));
+      const dir = mkdtempSync(join(tmpdir(), 'operator-upload-'));
+      try {
+        const bytes = Buffer.alloc(512 * 1024, 0xff);
+        const source = join(dir, 'archive');
+        writeFileSync(source, bytes);
+        await h.sandbox.copyFromHost(source, '/workspace/snapshot.gz');
+        const { opts, stdin } = h.execCalls.at(-1)!;
+        expect(opts.AttachStdin).toBe(true);
+        expect(opts.User).toBeUndefined();
+        expect(stdin.length).toBeGreaterThan(1);
+        expect(Buffer.concat(stdin)).toEqual(bytes);
+        expect(h.putArchive).not.toHaveBeenCalled();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('copyToHost streams the file out via `cat --`, not getArchive', async () => {
       const bytes = Buffer.from([0x1f, 0x8b, 0x00, 0xff, 0x42]);
       const h = await buildFsSandbox((cmd) =>
