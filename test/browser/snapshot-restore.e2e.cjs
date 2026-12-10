@@ -103,11 +103,24 @@ async function main() {
       op: 'open',
     });
     for (const scope of ['workdir', 'full']) {
-      const snap = await post('snapshots', {
+      let snap = await post('snapshots', {
         sandboxId: source.sandboxId,
         scope,
+        async: true,
       });
       snapshots.add(snap.snapshotId);
+      // Walking a cold Sysbox image can outlive a single HTTP request.
+      const deadline = Date.now() + 15 * 60_000;
+      while (snap.status === 'creating' && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2_000));
+        const response = await request(
+          'snapshots/' + snap.snapshotId,
+          undefined,
+          'GET',
+        );
+        assert(response.ok, 'Cannot read the capture status');
+        snap = await response.json();
+      }
       assert.equal(snap.status, 'ready');
       const members = execFileSync('tar', ['-tzf', snap.snapshotPath], {
         encoding: 'utf8',
