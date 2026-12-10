@@ -38,6 +38,11 @@ async function main() {
       docker: { runtime, images: { allowlist: [image.split(':')[0]] } },
     },
     browser: { image },
+    ingress: {
+      enabled: true,
+      wildcardDomain: 'snapshot-qa.invalid',
+      proxyHost: '127.0.0.1',
+    },
     snapshots: { compression: 'gzip' },
     maintenance: {
       containerSweepIntervalMs: 86400000,
@@ -94,6 +99,13 @@ async function main() {
   try {
     const source = await post('sandboxes', { browserEnabled: true });
     boxes.add(source.sandboxId);
+    const sourceInfo = await docker.getContainer(source.name).inspect();
+    assert(
+      !['default', 'bridge', 'host', 'none'].includes(
+        sourceInfo.HostConfig.NetworkMode,
+      ),
+    );
+
     const digest = await command(
       source.sandboxId,
       'head -c 2097152 /dev/urandom > /workspace/sample && echo full > /home/node/outside && sha256sum /workspace/sample',
@@ -127,6 +139,10 @@ async function main() {
       });
       assert.doesNotMatch(members, /(^|\/)run\/devic-browser(\/|$)/m);
       if (scope === 'full') {
+        assert.doesNotMatch(
+          members,
+          /^(?:\.\/)?etc\/(?:hosts|hostname|resolv\.conf)$/m,
+        );
         // A TTY used to mangle accented baseline filenames, making unchanged
         // certificate files appear in a Sysbox diff.
         assert.doesNotMatch(
@@ -161,7 +177,16 @@ async function main() {
         // file from the base image. Check that it restores alongside user data.
         const encoded = await command(
           source.sandboxId,
-          'echo previous > /workspace/legacy-marker && tar -C / -czf - etc/debian_version workspace/legacy-marker | base64 -w0',
+          [
+            'set -e',
+            'd=$(mktemp -d)',
+            'mkdir -p "$d/etc" "$d/workspace/etc"',
+            'for n in resolv.conf hosts hostname; do echo stale-network > "$d/etc/$n"; done',
+            'echo keep-project-hosts > "$d/workspace/etc/hosts"',
+            'echo previous > "$d/workspace/legacy-marker"',
+            'tar -czf - -C / etc/debian_version -C "$d" etc/resolv.conf ./etc/hosts etc/hostname workspace/etc/hosts workspace/legacy-marker | base64 -w0',
+            'rm -rf "$d"',
+          ].join('\n'),
         );
         try {
           await fs.writeFile(snap.snapshotPath, Buffer.from(encoded, 'base64'));
@@ -170,6 +195,14 @@ async function main() {
           assert.equal(
             await command(legacy.sandboxId, 'cat /workspace/legacy-marker'),
             'previous',
+          );
+          await command(
+            legacy.sandboxId,
+            [
+              'set -e',
+              'grep -qx keep-project-hosts /workspace/etc/hosts',
+              'for n in resolv.conf hosts hostname; do test -s /etc/$n && ! grep -q stale-network /etc/$n || exit 1; done',
+            ].join('\n'),
           );
           await stop(legacy.sandboxId);
         } finally {
@@ -181,6 +214,10 @@ async function main() {
       assert(restored.browserEnabled && !restored.attachedToExisting);
       const info = await docker.getContainer(restored.name).inspect();
       assert.equal(info.HostConfig.Runtime, runtime);
+      assert.notEqual(
+        info.HostConfig.NetworkMode,
+        sourceInfo.HostConfig.NetworkMode,
+      );
       assert.equal(
         await command(restored.sandboxId, "stat -c '%u:%g:%a' /workspace"),
         '0:18080:3770',

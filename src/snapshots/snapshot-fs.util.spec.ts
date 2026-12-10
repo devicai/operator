@@ -16,6 +16,16 @@ describe('buildExcludeMatcher', () => {
     expect(ex('/workspace/.devic-runtime-snapraw-abc.tar')).toBe(true);
   });
 
+  it('preserves Docker network mounts and keeps user files with similar names', () => {
+    const excluded = buildExcludeMatcher({ cleanup: 'none' });
+    for (const name of ['hosts', 'hostname', 'resolv.conf']) {
+      expect(excluded('/etc/' + name)).toBe(true);
+      expect(isSafeDeletePath('/etc/./' + name)).toBe(false);
+      expect(excluded('/workspace/etc/' + name)).toBe(false);
+      expect(excluded('/etc/' + name + '.backup')).toBe(false);
+    }
+  });
+
   it('keeps real installed content under cleanup=none', () => {
     const ex = buildExcludeMatcher({ cleanup: 'none' });
     expect(ex('/usr/local/bin/cowsay')).toBe(false);

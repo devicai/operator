@@ -54,6 +54,7 @@ import {
 } from '../runtime/runtime-provider.interface';
 import {
   buildExcludeMatcher,
+  DOCKER_NETWORK_FILES,
   cleanupPrefixes,
   partitionChanges,
   isSafeDeletePath,
@@ -2393,6 +2394,13 @@ export class SnapshotsService implements OnModuleInit {
     flags: string,
   ): string {
     const tar = `tar ${flags} ${sh(archive)}`;
+    // Old full archives may use either "etc/..." or "./etc/...". Only exclude
+    // these members at the filesystem root, never names under the workdir.
+    const networkExcludes = destination === '/'
+      ? DOCKER_NETWORK_FILES.flatMap((p) => [p.slice(1), '.' + p])
+          .map((member) => '--exclude=' + sh(member)).join(' ')
+      : '';
+
 
     // GNU tar attempts to chmod even existing directories before restoring
     // them. A protected sandbox can write children of /workspace but cannot
@@ -2404,7 +2412,10 @@ export class SnapshotsService implements OnModuleInit {
       `cd ${sh(destination)}`,
       // Root can restore directory metadata directly. Minimal images may use
       // BusyBox tar, which does not provide GNU's exact member exclusions.
-      `if [ "$(id -u)" = 0 ] || ! tar --version 2>/dev/null | grep -q 'GNU tar'; then exec ${tar}; fi`,
+      `set -- ${networkExcludes}`,
+      `if ! tar --version 2>/dev/null | grep -q 'GNU tar'; then exec ${tar} "$@"; fi`,
+      'set -- --anchored --no-wildcards "$@"',
+      `if [ "$(id -u)" = 0 ]; then exec ${tar} "$@"; fi`,
       'dirs=$(mktemp)',
       `trap 'rm -f "$dirs"' EXIT`,
       `tar --quoting-style=literal -tf ${sh(archive)} | while IFS= read -r entry; do`,
@@ -2412,7 +2423,7 @@ export class SnapshotsService implements OnModuleInit {
       `    if [ -d "$dir" ] && [ ! -O "$dir" ]; then printf '%s\\n' "$dir"; fi ;;`,
       '  esac',
       'done > "$dirs"',
-      'set -- --no-recursion --anchored --no-wildcards --exclude-from="$dirs"',
+      'set -- "$@" --no-recursion --exclude-from="$dirs"',
       // Older Sysbox captures can contain unchanged, read-only base files.
       // Accept an extraction error only when GNU tar verifies every member
       // against the resulting filesystem, including regular file contents.
