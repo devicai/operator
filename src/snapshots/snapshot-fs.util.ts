@@ -11,10 +11,20 @@
  * inside the sandbox. That keeps it unit-testable.
  */
 
+import { posix } from 'path';
+
 export type CleanupPreset = 'conservative' | 'none' | 'aggressive';
+
+/** Docker supplies these mounts for the new container and its own network. */
+export const DOCKER_NETWORK_FILES = [
+  '/etc/resolv.conf',
+  '/etc/hosts',
+  '/etc/hostname',
+];
 
 /** Pseudo / runtime filesystems and our own temp files — never snapshot these. */
 const ALWAYS_EXCLUDE_PREFIXES = [
+  ...DOCKER_NETWORK_FILES,
   '/proc',
   '/sys',
   '/dev',
@@ -167,10 +177,8 @@ export function sh(value: string): string {
  * is not a concrete absolute path (no root, no relative, no traversal).
  */
 export function isSafeDeletePath(p: string): boolean {
-  return (
-    typeof p === 'string' &&
-    p.startsWith('/') &&
-    p !== '/' &&
-    !p.split('/').includes('..')
-  );
+  if (typeof p !== 'string' || !p.startsWith('/') || p.split('/').includes('..'))
+    return false;
+  const target = posix.normalize(p).replace(/\/$/, '');
+  return target !== '' && !DOCKER_NETWORK_FILES.includes(target);
 }
