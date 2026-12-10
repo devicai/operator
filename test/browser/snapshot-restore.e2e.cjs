@@ -88,6 +88,7 @@ async function main() {
   }
   async function stop(id) {
     await post('sandboxes/' + id + '/stop', { save: false });
+    assert((await request('sandboxes/' + id, undefined, 'DELETE')).ok);
     boxes.delete(id);
   }
   try {
