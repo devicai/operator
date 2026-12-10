@@ -949,7 +949,6 @@ export class SnapshotsService implements OnModuleInit {
             onDiskPath,
             codec,
             (snapshot.metadata?.deletes as string[]) ?? [],
-            !!snapshot.browserEnabled,
           );
         } else {
           await this.restoreWorkdir(
@@ -957,7 +956,6 @@ export class SnapshotsService implements OnModuleInit {
             snapshot.workdir,
             sandboxId,
             onDiskPath,
-            !!snapshot.browserEnabled,
           );
         }
       } else {
@@ -2393,10 +2391,8 @@ export class SnapshotsService implements OnModuleInit {
     archive: string,
     destination: string,
     flags: string,
-    protectedBrowser: boolean,
   ): string {
     const tar = `tar ${flags} ${sh(archive)}`;
-    if (!protectedBrowser) return `${tar} -C ${sh(destination)}`;
 
     // GNU tar attempts to chmod even existing directories before restoring
     // them. A protected sandbox can write children of /workspace but cannot
@@ -2406,6 +2402,9 @@ export class SnapshotsService implements OnModuleInit {
       '(',
       'set -e',
       `cd ${sh(destination)}`,
+      // Root can restore directory metadata directly. Minimal images may use
+      // BusyBox tar, which does not provide GNU's exact member exclusions.
+      `if [ "$(id -u)" = 0 ] || ! tar --version 2>/dev/null | grep -q 'GNU tar'; then exec ${tar}; fi`,
       'dirs=$(mktemp)',
       `trap 'rm -f "$dirs"' EXIT`,
       `tar -tf ${sh(archive)} | while IFS= read -r entry; do`,
@@ -2424,13 +2423,12 @@ export class SnapshotsService implements OnModuleInit {
     workdir: string,
     sandboxId: string,
     onDiskPath: string,
-    protectedBrowser = false,
   ): Promise<void> {
     const guestTarPath = `${workdir}/.devic-runtime-restore-${sandboxId}.tar.gz`;
     await sandbox.copyFromHost(onDiskPath, guestTarPath);
 
     const extractResult = await sandbox.exec(
-      `${this.extractCommand(guestTarPath, workdir, '-xzf', protectedBrowser)} && rm -f ${sh(guestTarPath)}`,
+      `${this.extractCommand(guestTarPath, workdir, '-xzf')} && rm -f ${sh(guestTarPath)}`,
     );
     if (extractResult.code !== 0) {
       throw new Error(
@@ -2454,7 +2452,6 @@ export class SnapshotsService implements OnModuleInit {
     onDiskPath: string,
     codec: Codec,
     deletes: string[],
-    protectedBrowser = false,
   ): Promise<void> {
     const safe = (deletes ?? []).filter(isSafeDeletePath);
     const delListPath = `${workdir}/.devic-runtime-deletes-${sandboxId}`;
@@ -2473,7 +2470,7 @@ export class SnapshotsService implements OnModuleInit {
         'set -u',
         'cd / || exit 90',
         `T=${sh(guestTarPath)}`,
-        `${this.extractCommand(guestTarPath, '/', tarFlags, protectedBrowser)}; rc=$?`,
+        `${this.extractCommand(guestTarPath, '/', tarFlags)}; rc=$?`,
         `rm -f "$T"`,
         '[ "$rc" -eq 0 ] || exit "$rc"',
         deletesCmd,
