@@ -1,3 +1,4 @@
+import { IngressLink } from '../IngressLink';
 import { useState } from 'react';
 import {
   Button,
@@ -180,19 +181,9 @@ const SnapshotsPage: React.FC = () => {
         if (!row.publicUrl) {
           return <span style={{ fontSize: 11, opacity: 0.5 }}>-</span>;
         }
-        const host = row.publicUrl.replace(/^https?:\/\//, '');
         return (
           <div>
-            <Tooltip title={row.publicUrl}>
-              <a
-                href={row.publicUrl}
-                target="_blank"
-                rel="noreferrer"
-                style={{ fontSize: 11 }}
-              >
-                {host}
-              </a>
-            </Tooltip>
+            <IngressLink resource="snapshots" id={row.snapshotId} url={row.publicUrl} signed={row.publicUrlRequiresToken} />
             <div style={{ marginTop: 2 }}>
               {row.autoRestart === false ? (
                 <Tag color="default" style={{ fontSize: 10 }}>
@@ -437,9 +428,7 @@ const SnapshotsPage: React.FC = () => {
                       <>
                         {' '}
                         Served at{' '}
-                        <a href={selectedSnapshot.publicUrl} target="_blank" rel="noreferrer">
-                          {selectedSnapshot.publicUrl.replace(/^https?:\/\//, '')}
-                        </a>
+                        <IngressLink resource="snapshots" id={selectedSnapshot.snapshotId} url={selectedSnapshot.publicUrl} signed={selectedSnapshot.publicUrlRequiresToken} />
                         .
                       </>
                     )}
