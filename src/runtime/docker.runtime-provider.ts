@@ -251,7 +251,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
   async create(cfg: RuntimeSandboxConfig): Promise<RuntimeSandbox> {
     await this.ensureDaemonInfo();
     await this.ensureImage(cfg.image, cfg.baselineImage);
-    await this.removeIfExists(cfg.name);
+    if (!cfg.allocation) await this.removeIfExists(cfg.name);
 
     const env = Object.entries(cfg.env).map(([k, v]) => `${k}=${v}`);
     const exposed: Record<string, Record<string, never>> = {};
@@ -345,9 +345,16 @@ export class DockerRuntimeProvider implements RuntimeProvider {
           ...(isolatedBrowser && { 'devic-sandbox.browser': 'isolated-v1' }),
           'devic-sandbox.managed': 'true',
           'devic-sandbox.name': cfg.name,
-          ...(cfg.baselineImage
-            ? { [BASELINE_IMAGE_LABEL]: cfg.baselineImage }
-            : {}),
+          ...(cfg.allocation && {
+            'devic-sandbox.worker': cfg.allocation.owner,
+            'operator.cpus': String(cfg.cpus),
+            'operator.memory': String(cfg.memoryMib),
+            'operator.disk': String(cfg.allocation.diskMib),
+            'operator.port': String(
+              cfg.networkPolicy === 'deny-all' ? 0 : cfg.exposedHttpPort,
+            ),
+          }),
+          ...(cfg.baselineImage ? { [BASELINE_IMAGE_LABEL]: cfg.baselineImage } : {}),
         },
       });
 
@@ -2034,5 +2041,3 @@ class DockerShellSession implements ShellSession {
     this.markClosed();
   }
 }
-
-

@@ -769,11 +769,15 @@ extensions:
 
 Devic sends these headers automatically. No code changes needed.
 
+## Distributed execution (experimental)
+
+Omitting `cluster` keeps the standalone service. A [single control plane and Docker workers](docs/control-plane.md) can also share the API. Workers initiate mutually authenticated connections. Each snapshot can live on its originating volume or move between eligible workers through S3. Use a fresh database and Redis for the cluster.
+
 ## Roadmap
 
 Planned improvements:
 
-- **Distributed execution** — [Control plane and worker design](docs/control-plane.md) with portable and host-pinned snapshots.
+- **Controller failover** — generation fencing across redundant controllers and verified worker image caches.
 - **Snapshot scheduling** — Periodic auto-snapshots for long-running sandboxes.
 - **Resource metrics** — Per-sandbox CPU, memory, disk and network usage from the active runtime backend.
 - **Additional runtime backends** — gVisor (`runsc`) and Daytona self-hosted are candidates once the abstraction stabilises.

@@ -1,3 +1,4 @@
+import { validateCluster } from '../cluster/config';
 import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import * as yaml from 'js-yaml';
@@ -225,6 +226,7 @@ export function loadConfig(configPath?: string): ModuleConfig {
     }
   }
 
+  validateCluster(resolved);
   return resolved;
 }
 

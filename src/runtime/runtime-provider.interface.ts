@@ -14,6 +14,7 @@ import type {
  */
 
 export interface RuntimeSandboxConfig {
+  allocation?: { owner: string; diskMib: number };
   browserEnabled?: boolean;
   name: string;
   image: string;
@@ -248,6 +249,14 @@ export interface SandboxAddress {
 }
 
 export interface RuntimeProvider {
+  onEnrolled?: (id: string) => void;
+  plan?: import('../cluster/controller').ControllerRuntime['plan'];
+  cancel?(name: string): void;
+  workers?: import('../cluster/controller').ControllerRuntime['workers'];
+  tunnel?: import('../cluster/controller').ControllerRuntime['tunnel'];
+  storePinned?: import('../cluster/controller').ControllerRuntime['storePinned'];
+  readPinned?: import('../cluster/controller').ControllerRuntime['readPinned'];
+  deletePinned?: import('../cluster/controller').ControllerRuntime['deletePinned'];
   /** Create + start a new sandbox. The returned object is already running. */
   create(config: RuntimeSandboxConfig): Promise<RuntimeSandbox>;
 
@@ -262,10 +271,7 @@ export interface RuntimeProvider {
    * and an internal port (the port a service inside the sandbox listens on).
    * Returns null if the sandbox does not exist or the port is not reachable.
    */
-  getAddress(
-    name: string,
-    internalPort: number,
-  ): Promise<SandboxAddress | null>;
+  getAddress(name: string, internalPort: number): Promise<SandboxAddress | null>;
 
   /**
    * Optional: ensure the calling process can reach this sandbox over the

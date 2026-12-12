@@ -1,8 +1,100 @@
-# Distributed Operator design
+# Distributed Operator
 
-**Status** — proposal with an executable placement example. Today one Operator process owns a database, its runtime, its routes and its background jobs. S3 makes an archive portable, but starting multiple instances against the same database is unsafe. In particular, boot recovery in `SnapshotsService.onModuleInit` currently resets all unfinished captures. Replace that logic before adding a second writer.
+**Experimental.** The binary supports three roles. Omit `cluster` or specify `cluster.role: standalone` to keep the single-host service. Use one `control-plane` process and one or more `worker` processes for distributed Docker execution. Use a dedicated MongoDB database, Redis namespace and object prefix. Never point a standalone process at a cluster database. The startup recovery code belongs exclusively to its single writer.
 
-## Responsibilities
+## Configuration
+
+Start with the same build and image allowlist on each machine. The examples below show the relevant entries in separate config files. Give the controller its own API and ingress credentials and TLS server certificate. Mount the worker CA, certificate and private key read-only on each host. Each worker certificate needs an exact DNS SAN matching its allowlisted ID, such as `worker-a`. The server certificate must cover the configured controller hostname. Use a private CA dedicated to Operator. Each instance only needs its own private key.
+
+```yaml
+# Controller
+server:
+  port: 3200
+cluster:
+  role: control-plane
+  listen: 0.0.0.0
+  port: 9443
+  pool: default
+  platform: linux/x64
+  workers: [worker-a, worker-b]
+  diskMibPerSandbox: 512
+  ca: /run/operator/ca.pem
+  cert: /run/operator/controller.pem
+  key: /run/operator/controller.key
+database:
+  provider: mongodb
+  uri: ${OPERATOR_MONGODB_URI}
+redis:
+  url: ${OPERATOR_REDIS_URL}
+runtime:
+  type: docker
+  docker:
+    images:
+      allowlist: [node]
+auth:
+  enabled: true
+  strategy: api-key
+  apiKeys:
+    - name: backend
+      key: ${SANDBOX_API_KEY}
+snapshots:
+  compression: gzip
+  s3:
+    enabled: true
+    bucket: ${OPERATOR_S3_BUCKET}
+    prefix: operator-cluster
+    endpoint: ${OPERATOR_S3_ENDPOINT}
+    region: us-east-1
+    forcePathStyle: true
+    accessKeyId: ${OPERATOR_S3_ACCESS_KEY_ID}
+    secretAccessKey: ${OPERATOR_S3_SECRET_ACCESS_KEY}
+```
+
+Keep port 9443 on the private network. The public API and [signed ingress](security-and-storage.md) run only on the controller. Do not mount the Docker socket there. Give the controller temporary space for concurrent captures, downloads and ZIP transfers. Mount the Docker socket and one persistent, exclusive directory at `/data` on each worker. Docker defaults to `sysbox-runc` unless configured otherwise. Disable hot pooling, image cache, live commits and direct port publishing in both roles. Configure any outbound traffic policy separately on each worker.
+
+```yaml
+# Worker A. Change id and certificate files on B.
+cluster:
+  role: worker
+  host: controller.internal.example
+  port: 9443
+  id: worker-a
+  pool: default
+  volume: /data
+  ca: /run/operator/ca.pem
+  cert: /run/operator/worker-a.pem
+  key: /run/operator/worker-a.key
+  capacity:
+    cpus: 4
+    memoryMib: 8192
+    diskMib: 40960
+    slots: 8
+runtime:
+  type: docker
+  docker:
+    images:
+      allowlist: [node]
+```
+
+Workers make outbound TLS 1.3 connections and serve typed, multiplexed HTTP/2 operations on that connection. A worker runs no Nest API, database clients or startup sweeps. It checks the worker and volume encoded in each allocation against local Docker labels. HTTP and WebSocket previews use the sandbox's assigned port through the same connection. Keep the controller and worker builds and container images consistent. Pin base images to identical digests on all compatible hosts.
+
+## API and placement
+
+Use the usual authenticated endpoints. `GET /api/v1/health/workers` lists connected workers, reservations, configured capacity, drain state and free space. The selected ID appears in `sandbox.metadata.workerId`. CPU, RAM, slots and a disk reservation must fit. Placement minimizes the highest projected utilization, breaking ties by worker ID. The worker serializes resource admissions and rechecks Docker inventory. Disk reservations guide scheduling. Configure separate storage quotas if hard disk limits are needed.
+
+The optional `storage` field on `POST /api/v1/snapshots` accepts `s3` or `local`. With S3 enabled, captures default to S3. Without it, captures default to the source worker. For example, send `{"sandboxId":"…","storage":"local","scope":"full"}` to keep a snapshot on its current worker even with S3 enabled. ZIP imports use the configured default. A local ZIP import chooses an eligible worker.
+
+The controller owns metadata, the S3 client and the single-writer claim for linked restores. A portable snapshot can restore on another worker once its linked owner has stopped, or as an independent fork. A local snapshot records `remoteArtifact.pin.workerId`, the volume ID in `.operator-volume`, a generation key, length and SHA-256. The worker publishes the verified artifact atomically. The controller checks it again before extraction. Preserve the marker along with all artifacts when recovering the original volume. An offline, replaced or exhausted pinned worker returns HTTP 503. It never silently moves to another host. Linked saves keep the chosen storage mode. For either mode, back up MongoDB alongside the snapshot data.
+
+## Failure behavior and limits
+
+- Workers reconnect automatically. The controller polls every two seconds and retires a stale connection within ten seconds. A running worker that loses the controller for 15 seconds attempts to pause its own containers. An authorized operation can resume them on reconnection. A dead worker process cannot fence a live Docker daemon. An offline linked writer keeps its claim until recovery. Do not promote another writer on heartbeat loss.
+- Each worker gets one session. Set `draining: true` and restart the worker to stop new placements there. No automatic migration runs. Stop or checkpoint applications before maintenance.
+- The controller acquires a unique record in `operator_controller` before starting recovery. SIGTERM or SIGINT closes the app and releases that generation. An abrupt exit leaves a claim. First isolate and confirm the previous writer has stopped, reconcile pending writes and take a backup. Only then may an administrator clear that specific stale generation and start a replacement. There is no automatic controller failover.
+- One controller mediates all archive data. Transfers stream through private temporary files. File reads through the text API are limited to 100 MiB, and JSON command results to 16 MiB. Use streaming downloads or the terminal for larger output. This release has no worker image cache or automatic garbage collection for uploads interrupted between artifact publication and a MongoDB commit.
+- Run the reproducible integration suite on a disposable Docker host with `APP_IMAGE=operator:test bash test/integration/cluster/run.sh` after building that tag and making `node:24` available. It uses two real worker processes with separate volumes on the same daemon, a private CA, MongoDB, Redis and an isolated SeaweedFS S3 endpoint. It covers placement, disconnected and replaced disks, a paused controller, signed previews, terminal, save/restore across workers, and cleanup. It does not simulate two physical server failures.
+
+## Running components
 
 ```mermaid
 flowchart LR
@@ -13,15 +105,19 @@ flowchart LR
   WB[Operator worker B] <-->|outbound mTLS session| CP
   WA --> DA[Local runtime and pinned volume A]
   WB --> DBB[Local runtime and pinned volume B]
-  WA -->|scoped object transfers| S3[(Private object store)]
-  WB -->|scoped object transfers| S3
+  CP -->|archives| S3[(Private object store)]
+  WB --> VB[(Pinned volume B)]
 ```
+
+## Longer-term design goals
+
+The following sections describe the intended high-availability design. The single-controller release above covers a subset. Its actual configuration, placement rules and failure behavior are documented above.
 
 Ship the same binary with three roles. Standalone keeps the current behavior. A control plane runs the public API, authorization, ingress, scheduler, quotas, TTL decisions and durable reconciliation. A worker runs the runtime provider, local network policy, cache, disk checks and execution streams. Workers have no public listeners, database credentials, ingress signing secrets or general bucket access. The control plane has no Docker socket. Keep local sandbox bridge addresses on their own workers.
 
 A worker enrolls with a unique, revocable certificate bound to its stable worker ID and pool. Each boot gets a new incarnation ID. A multiplexed outbound mTLS connection carries heartbeats, typed commands and bounded streams. API keys stay at the control plane. A job identifies the tenant, sandbox, request ID, worker incarnation, generation, expiry, image digest, network policy digest and resource limits. A worker rejects assignments outside its pool or limits. Never accept a raw Docker configuration or a host path from a client.
 
-## Storage and placement contract
+## Target storage and placement contract
 
 | Snapshot field | Portable | Pinned |
 | --- | --- | --- |

@@ -18,6 +18,7 @@ import { pipeline } from 'node:stream/promises';
 import { S3Config } from '../config/config.types';
 
 export interface RemoteArtifact {
+  pin?: import('../cluster/placement').Pin;
   key: string;
   sha256: string;
   size: number;

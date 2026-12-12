@@ -1,5 +1,6 @@
+import { RUNTIME_PROVIDER, RuntimeProvider } from '../runtime/runtime-provider.interface';
 import { Grant, matchesRoute } from './signed-access';
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import * as net from 'net';
 import { CONFIG } from '../config/config.loader';
 import { ModuleConfig } from '../config/config.types';
@@ -86,6 +87,7 @@ export class SandboxWakeupService {
     @Inject(CONFIG) private readonly config: ModuleConfig,
     private readonly registry: IngressRegistry,
     private readonly snapshotRepo: SnapshotRepository,
+    @Optional() @Inject(RUNTIME_PROVIDER) private readonly runtime?: RuntimeProvider,
   ) {}
 
   registerRestorer(fn: SnapshotRestorer): void {
@@ -233,10 +235,15 @@ export class SandboxWakeupService {
     const entry = await this.registry.lookup(subdomain).catch(() => null);
     if (entry && grant && !matchesRoute(grant, entry)) return { state: 'idle' };
     if (entry) {
-      const answering = await this.isAnswering(
-        entry.upstreamHost,
-        entry.upstreamPort,
-      );
+      const answering = this.runtime?.tunnel
+        ? await this.runtime
+            .tunnel(entry.upstreamHost, entry.upstreamPort, entry.sandboxId)
+            .then((channel) => {
+              channel.close();
+              return true;
+            })
+            .catch(() => false)
+        : await this.isAnswering(entry.upstreamHost, entry.upstreamPort);
       if (answering) return { state: 'ready' };
       // Routed but silent: keep waiting. Someone may still start the service,
       // and the page reloads as soon as they do.

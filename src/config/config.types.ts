@@ -1,4 +1,5 @@
 export interface ModuleConfig {
+  cluster?: import('../cluster/config').ClusterConfig;
   server: ServerConfig;
   database: DatabaseConfig;
   redis: RedisConfig;

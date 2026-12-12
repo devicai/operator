@@ -1,0 +1,127 @@
+import { randomUUID, createHash } from 'node:crypto';
+import { mkdtemp, rm, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { tmpdir } from 'node:os';
+import { ModuleConfig } from '../config/config.types';
+import { ControllerConfig, validateCluster } from './config';
+import { empty, rank, placement, workerName, WorkerStatus } from './placement';
+import { Volume } from './volume';
+
+const tls = { ca: '/ca', key: '/key', cert: '/cert' };
+const cp: ControllerConfig = {
+  ...tls,
+  role: 'control-plane',
+  listen: '127.0.0.1',
+  port: 9443,
+  platform: 'linux/x64',
+  workers: ['a', 'b'],
+  pool: 'default',
+  diskMibPerSandbox: 512,
+};
+const capacity = { cpus: 4, memoryMib: 2048, slots: 3, diskMib: 4096 };
+const need = { cpus: 1, memoryMib: 512, diskMib: 512, slots: 1 };
+const worker = (id: string): WorkerStatus => ({
+  id,
+  incarnation: randomUUID(),
+  volume: randomUUID().replaceAll('-', ''),
+  pool: cp.pool,
+  platform: cp.platform,
+  capacity,
+  used: empty(),
+  draining: false,
+  freeDiskMib: 8192,
+});
+const config = (cluster: unknown, other = {}) =>
+  ({ runtime: { type: 'docker' }, cluster, ...other }) as ModuleConfig;
+const auth = { enabled: true, apiKeys: [{ key: randomUUID() }] };
+const base = {
+  auth,
+  database: { uri: 'mongodb://localhost/test' },
+  redis: { url: 'redis://localhost' },
+};
+
+it('keeps standalone opt-in free and rejects partial or unsafe roles', () => {
+  expect(() => validateCluster(config(undefined))).not.toThrow();
+  expect(() => validateCluster(config(cp, base))).not.toThrow();
+  for (const c of [
+    config({ role: 'typo' }),
+    config(cp),
+    config({ ...cp, workers: ['a', 'a'] }, base),
+    config(cp, { ...base, hotPool: { enabled: true } }),
+    config(cp, { ...base, snapshots: { imageCache: { enabled: true } } }),
+    config(
+      {
+        ...tls,
+        role: 'worker',
+        id: 'a',
+        host: 'controller',
+        capacity,
+        volume: '/vol',
+      },
+      base,
+    ),
+  ])
+    expect(() => validateCluster(c)).toThrow();
+});
+it('balances demand and preserves disk identity across controller restarts', () => {
+  const a = worker('a'),
+    b = worker('b');
+  a.used = need;
+  const pin = { workerId: 'a', volume: a.volume };
+  expect(rank(cp, [a, b], need)).toBe(b);
+  expect(rank(cp, [b, a], need, pin)).toBe(a);
+  expect(placement(workerName(pin, '0123456789ab'))).toEqual(pin);
+  expect(() => placement('sandbox-0123456789ab')).toThrow();
+  expect(rank(cp, [b], need, pin)).toBeUndefined();
+  expect(rank(cp, [worker('a'), b], need, pin)).toBeUndefined();
+});
+it('checks all capacity limits and refuses drained, unknown or mismatched workers', () => {
+  for (const patch of [
+    { pool: 'other' },
+    { platform: 'other' },
+    { id: 'other' },
+    { draining: true },
+    { freeDiskMib: 1 },
+  ]) {
+    expect(rank(cp, [{ ...worker('a'), ...patch }], need)).toBeUndefined();
+  }
+  for (const k of Object.keys(need)) {
+    expect(rank(cp, [worker('a')], { ...need, [k]: 999999 })).toBeUndefined();
+  }
+});
+it('commits immutable verified data and rejects wrong volumes, paths and partial writes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'operator-volume-'));
+  try {
+    const v = new Volume(root, 'a');
+    const data = Buffer.from('fixture');
+    const meta = {
+      pin: v.pin,
+      key: randomUUID(),
+      size: data.length,
+      sha256: createHash('sha256').update(data).digest('hex'),
+    };
+    await v.put(meta, Readable.from([data]));
+    expect(new Volume(root, 'a').pin).toEqual(v.pin);
+    expect(() => v.file({ ...meta, key: '../secrets' })).toThrow();
+    expect(() =>
+      v.file({ ...meta, pin: { ...meta.pin, volume: 'wrong' } }),
+    ).toThrow();
+    await expect(v.put(meta, Readable.from([data]))).rejects.toThrow();
+    for (const sample of [
+      Buffer.from('bad'),
+      Buffer.from('corrupt'),
+      Buffer.from('oversize'),
+    ]) {
+      await expect(
+        v.put({ ...meta, key: randomUUID() }, Readable.from([sample])),
+      ).rejects.toThrow();
+    }
+    expect((await readdir(root)).sort()).toEqual([
+      '.operator-volume',
+      meta.key,
+    ]);
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});

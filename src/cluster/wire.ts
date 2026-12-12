@@ -1,0 +1,111 @@
+import {
+  ClientHttp2Session,
+  ClientHttp2Stream,
+  ServerHttp2Stream,
+} from 'node:http2';
+import { Readable, Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { ServiceUnavailableException } from '@nestjs/common';
+
+export class Unavailable extends ServiceUnavailableException {
+  constructor(message = 'Worker unavailable or operation rejected') {
+    super(message);
+  }
+}
+
+export async function collect(input: Readable, max = 16 * 1024 * 1024) {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of input) {
+    size += chunk.length;
+    if (size > max) throw new Error('RPC size limit');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString();
+}
+export function reply(stream: ServerHttp2Stream, value: unknown = null) {
+  const b = Buffer.from(JSON.stringify(value));
+  if (b.length > 16 * 1024 * 1024) throw Error('Result too large');
+  stream.respond({ ':status': 200 });
+  stream.end(b);
+}
+
+export class Link {
+  constructor(readonly session: ClientHttp2Session) {}
+  private async send(
+    op: string,
+    body: unknown,
+    source?: Readable,
+    duplex = false,
+  ) {
+    if (this.session.destroyed || this.session.closed) throw new Unavailable();
+    const stream = this.session.request(
+      {
+        ':method': 'POST',
+        ':path': '/' + op,
+        ...(source || duplex
+          ? {
+              'operator-meta': Buffer.from(JSON.stringify(body)).toString(
+                'base64url',
+              ),
+            }
+          : {}),
+      },
+      { endStream: false },
+    );
+    stream.on('error', () => {});
+    stream.setTimeout(op === 'status' ? 4500 : 300000, () =>
+      stream.destroy(new Error('Worker timeout')),
+    );
+    const response = new Promise<ClientHttp2Stream>((resolve, reject) => {
+      stream.once('response', (h) => {
+        if (h[':status'] !== 200) {
+          stream.resume();
+          reject(
+            new Unavailable(
+              h[':status'] === 429 ? 'Worker capacity exhausted' : undefined,
+            ),
+          );
+        } else resolve(stream);
+      });
+      stream.once('error', () => reject(new Unavailable()));
+      stream.once('close', () => reject(new Unavailable()));
+    });
+    if (duplex) return response;
+    if (!source) {
+      stream.end(JSON.stringify(body));
+      return response;
+    }
+    try {
+      return (await Promise.all([response, pipeline(source, stream)]))[0];
+    } catch {
+      stream.destroy();
+      throw new Unavailable();
+    }
+  }
+  async rpc<T>(op: string, args: unknown = {}): Promise<T> {
+    try {
+      return JSON.parse(await collect(await this.send(op, args))) as T;
+    } catch (e) {
+      if (e instanceof Unavailable) throw e;
+      throw new Unavailable();
+    }
+  }
+  async upload<T>(op: string, meta: unknown, stream: Readable): Promise<T> {
+    const result = await this.send(op, meta, stream);
+    return JSON.parse(await collect(result)) as T;
+  }
+  async download(op: string, meta: unknown, out: Writable) {
+    const stream = await this.send(op, meta).catch((e) => {
+      out.destroy();
+      throw e;
+    });
+    await pipeline(stream, out);
+  }
+  async tunnel(args: unknown) {
+    return this.send('tunnel', args, undefined, true);
+  }
+  async receive(op: string, args: unknown) {
+    return this.send(op, args);
+  }
+}

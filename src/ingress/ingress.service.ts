@@ -48,6 +48,9 @@ export class IngressService implements OnModuleInit {
     if (!this.isEnabled()) return;
     // Deliberately not awaited: a slow or unreachable runtime must not hold up
     // the whole application boot, and every sandbox is repaired independently.
+    if (this.runtime.plan) {
+      this.runtime.onEnrolled = (id) => void this.republishRunningSandboxes(id);
+    }
     void this.republishRunningSandboxes();
   }
 
@@ -66,7 +69,7 @@ export class IngressService implements OnModuleInit {
    * Republishing is idempotent and also picks up an address that changed while
    * we were away.
    */
-  private async republishRunningSandboxes(): Promise<void> {
+  private async republishRunningSandboxes(workerId?: string): Promise<void> {
     let sandboxes: SandboxDocument[];
     try {
       sandboxes = await this.sandboxRepo.findPublished();
@@ -80,6 +83,7 @@ export class IngressService implements OnModuleInit {
 
     let repaired = 0;
     for (const sandbox of sandboxes) {
+      if (workerId && sandbox.metadata.workerId !== workerId) continue;
       try {
         const result = await this.publish(sandbox);
         if (result) {

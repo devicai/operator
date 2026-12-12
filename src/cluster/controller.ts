@@ -1,0 +1,313 @@
+import { Logger } from '@nestjs/common';
+import { connect } from 'node:http2';
+import { createServer, Server, TLSSocket } from 'node:tls';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
+import { ControllerConfig, tlsOptions } from './config';
+import {
+  add,
+  Capacity,
+  dimensions,
+  Pin,
+  placement,
+  rank,
+  WorkerStatus,
+  workerName,
+} from './placement';
+import { Link, Unavailable } from './wire';
+import { RemoteBox } from './remote-box';
+import {
+  ManagedSandboxInfo,
+  RuntimeProvider,
+  RuntimeSandboxConfig,
+  RuntimeStatus,
+} from '../runtime/runtime-provider.interface';
+import { RemoteArtifact } from '../snapshots/remote-snapshots';
+import { hashFile, verifyBlob } from './volume';
+
+interface Peer {
+  link: Link;
+  last: number;
+  status?: WorkerStatus;
+  busy: boolean;
+}
+export class ControllerRuntime implements RuntimeProvider {
+  private readonly peers = new Map<string, Peer>();
+  private readonly reservations = new Map<
+    string,
+    { need: Capacity; deadline: number }
+  >();
+  private readonly logger = new Logger('Controller');
+  onEnrolled?: (id: string) => void;
+  private server?: Server;
+  private timer?: NodeJS.Timeout;
+  constructor(
+    readonly c: ControllerConfig,
+    readonly previewPort: number,
+  ) {}
+  async onModuleInit() {
+    const server = (this.server = createServer(
+      { ...tlsOptions(this.c), requestCert: true, handshakeTimeout: 5000 },
+      (sock) => this.enroll(sock),
+    ));
+    server.maxConnections = this.c.workers.length + 8;
+    await new Promise<void>((ok, fail) => {
+      server.once('error', fail);
+      server.listen(this.c.port, this.c.listen, () => {
+        server.off('error', fail);
+        ok();
+      });
+    });
+    this.timer = setInterval(() => {
+      for (const [id, p] of this.peers) void this.poll(id, p);
+      for (const [name, r] of this.reservations)
+        if (r.deadline < Date.now()) this.reservations.delete(name);
+    }, 2000);
+  }
+  onModuleDestroy() {
+    clearInterval(this.timer);
+    for (const p of this.peers.values()) p.link.session.destroy();
+    this.server?.close();
+  }
+  private enroll(socket: TLSSocket) {
+    const cert = socket.getPeerX509Certificate();
+    const ids = this.c.workers.filter(
+      (id) =>
+        cert?.checkHost(id, { subject: 'never', wildcards: false }) === id,
+    );
+    if (
+      !socket.authorized ||
+      socket.alpnProtocol !== 'operator/1' ||
+      ids.length !== 1 ||
+      this.peers.has(ids[0])
+    ) {
+      socket.destroy();
+      return;
+    }
+    const id = ids[0];
+    const session = connect('https://' + id, {
+      createConnection: () => socket,
+      settings: { enablePush: false },
+    });
+    const peer: Peer = {
+      link: new Link(session),
+      last: Date.now(),
+      busy: false,
+    };
+    this.peers.set(id, peer);
+    session.on('error', () => session.destroy());
+    session.once('close', () => {
+      if (this.peers.get(id) === peer) this.peers.delete(id);
+    });
+    void this.poll(id, peer);
+  }
+  private async poll(id: string, p: Peer) {
+    if (Date.now() - p.last > 10000) {
+      p.link.session.destroy();
+      return;
+    }
+    if (p.busy) return;
+    p.busy = true;
+    try {
+      const status = await p.link.rpc<WorkerStatus>('status');
+      if (
+        status.id !== id ||
+        status.pool !== this.c.pool ||
+        status.platform !== this.c.platform ||
+        !/^[a-f0-9]{32}$/.test(status.volume) ||
+        !status.incarnation ||
+        (p.status &&
+          (p.status.volume !== status.volume ||
+            p.status.incarnation !== status.incarnation)) ||
+        !dimensions.every(
+          (k) =>
+            Number.isSafeInteger(status.capacity[k]) &&
+            status.capacity[k] > 0 &&
+            Number.isSafeInteger(status.used[k]) &&
+            status.used[k] >= 0,
+        )
+      )
+        throw Error('Invalid worker heartbeat');
+      const first = !p.status;
+      if (first) this.logger.log('Enrolled ' + id);
+      p.last = Date.now();
+      p.status = status;
+      if (first) this.onEnrolled?.(id);
+    } catch {
+      p.link.session.destroy();
+    } finally {
+      p.busy = false;
+    }
+  }
+  private peer(pin: Pin) {
+    const peer = this.peers.get(pin.workerId);
+    if (
+      !peer?.status ||
+      peer.status.volume !== pin.volume ||
+      Date.now() - peer.last > 10000
+    )
+      throw new Unavailable('Worker or volume offline');
+    return peer;
+  }
+  private links() {
+    const result: WorkerStatus[] = [];
+    for (const [id, p] of this.peers) {
+      if (!p.status || Date.now() - p.last > 10000) continue;
+      const used = { ...p.status.used };
+      for (const [name, r] of this.reservations)
+        if (placement(name).workerId === id && r.deadline > Date.now())
+          add(used, r.need);
+      result.push({ ...p.status, used });
+    }
+    return result;
+  }
+  workers() {
+    return this.links().map(
+      ({ id, capacity, used, freeDiskMib, draining }) => ({
+        id,
+        capacity,
+        used,
+        freeDiskMib,
+        draining,
+      }),
+    );
+  }
+  private pick(need: Capacity, pin?: Pin): Pin {
+    const w = rank(this.c, this.links(), need, pin);
+    if (!w)
+      throw new Unavailable(
+        pin
+          ? 'Pinned worker or volume unavailable'
+          : 'No eligible worker capacity',
+      );
+    return { workerId: w.id, volume: w.volume };
+  }
+  plan(id: string, cpus: number, memoryMib: number, pin?: Pin) {
+    const need = {
+      slots: 1,
+      diskMib: this.c.diskMibPerSandbox,
+      cpus,
+      memoryMib,
+    };
+    const w = this.pick(need, pin);
+    const name = workerName(w, id);
+    this.reservations.set(name, { need, deadline: Date.now() + 30000 });
+    return { ...w, name };
+  }
+  cancel(name: string) {
+    this.reservations.delete(name);
+  }
+  private link(name: string) {
+    return this.peer(placement(name)).link;
+  }
+  async create(cfg: RuntimeSandboxConfig) {
+    const r = this.reservations.get(cfg.name);
+    if (!r || r.deadline < Date.now())
+      throw new Unavailable('Placement expired');
+    const pin = placement(cfg.name);
+    try {
+      const peer = this.peer(pin);
+      r.deadline = Date.now() + 300000;
+      await peer.link.rpc('create', {
+        name: cfg.name,
+        image: cfg.image,
+        cpus: cfg.cpus,
+        memoryMib: cfg.memoryMib,
+        diskMib: r.need.diskMib,
+        workdir: cfg.workdir,
+        env: cfg.env,
+        networkPolicy: cfg.networkPolicy,
+        exposedHttpPort: cfg.exposedHttpPort ?? this.previewPort,
+        browserEnabled: cfg.browserEnabled,
+      });
+      if (this.peer(pin) !== peer) throw new Unavailable();
+      await this.poll(pin.workerId, peer);
+      return new RemoteBox(peer.link, cfg.name);
+    } finally {
+      this.cancel(cfg.name);
+    }
+  }
+  async get(name: string) {
+    const link = this.link(name);
+    const status = await link.rpc<RuntimeStatus | null>('get', { name });
+    if (!status) return null;
+    return {
+      status,
+      connect: async () => new RemoteBox(link, name),
+      start: async () => {
+        await link.rpc('start', { name });
+        return new RemoteBox(link, name);
+      },
+    };
+  }
+  async remove(name: string) {
+    const pin = placement(name),
+      p = this.peer(pin);
+    await p.link.rpc('remove', { name });
+    await this.poll(pin.workerId, p);
+  }
+  async listManaged(options?: { withSize?: boolean }) {
+    const results = await Promise.all(
+      this.links().map((w) =>
+        this.peer({ workerId: w.id, volume: w.volume })
+          .link.rpc<ManagedSandboxInfo[]>('list', options)
+          .then((rows) =>
+            rows.filter((row) => {
+              const pin = placement(row.name);
+              return pin.workerId === w.id && pin.volume === w.volume;
+            }),
+          )
+          .catch(() => []),
+      ),
+    );
+    return results.flat();
+  }
+  async getAddress(name: string, port: number) {
+    // A symbolic allocation, never an address from the worker or from Redis.
+    await this.link(name).rpc('address', { name, port });
+    return { host: name, port };
+  }
+  async tunnel(name: string, port: number, id: string) {
+    if (!name.endsWith('.' + id)) throw new Unavailable();
+    return this.link(name).tunnel({ name, port });
+  }
+  async storePinned(file: string, name?: string, pin?: Pin) {
+    const target =
+      pin ??
+      (name
+        ? placement(name)
+        : this.pick({
+            slots: 1,
+            cpus: 1,
+            memoryMib: 256,
+            diskMib: this.c.diskMibPerSandbox,
+          }));
+    if (name && workerName(target, name.split('.')[2]) !== name)
+      throw new Unavailable('Wrong local snapshot owner');
+    const data = { ...(await hashFile(file)), key: randomUUID(), pin: target };
+    await this.peer(target).link.upload('put', data, createReadStream(file));
+    return data;
+  }
+  async readPinned(meta: RemoteArtifact, dir: string) {
+    const file = join(dir, '.saving-pinned-' + randomUUID());
+    const release = () => rm(file, { force: true });
+    try {
+      const source = await this.peer(meta.pin!).link.receive('fetch', meta);
+      await pipeline(
+        source,
+        verifyBlob(meta),
+        createWriteStream(file, { flags: 'wx', mode: 0o600 }),
+      );
+      return { path: file, release };
+    } catch {
+      await release();
+      throw new Unavailable('Pinned artifact unavailable or corrupt');
+    }
+  }
+  async deletePinned(meta: RemoteArtifact) {
+    await this.peer(meta.pin!).link.rpc('delete', meta);
+  }
+}
