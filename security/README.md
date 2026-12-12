@@ -51,8 +51,8 @@ syscall that `apt`/`npm`/`pip` need):
    ```
 
 The path is resolved relative to the process working directory and its JSON is
-validated at startup; a missing or malformed file falls back to the daemon
-default with a warning (it never silently disables filtering).
+validated at startup. A missing or malformed custom profile stops startup so
+the selected policy cannot be silently weakened.
 
 > Always validate a custom profile against your real workloads before enabling
 > it in production — a missing syscall surfaces as an opaque `EPERM` at runtime.

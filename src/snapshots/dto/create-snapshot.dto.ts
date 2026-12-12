@@ -4,6 +4,14 @@ import { IsString, IsOptional, IsIn, IsBoolean } from 'class-validator';
 export type SnapshotScope = 'full' | 'workdir';
 
 export class CreateSnapshotDto {
+  @ApiPropertyOptional({
+    enum: ['local', 's3'],
+    description: 'Cluster placement. Local pins the snapshot to its source worker and disk.',
+  })
+  @IsOptional()
+  @IsIn(['local', 's3'])
+  storage?: 'local' | 's3';
+
   @ApiProperty({ description: 'ID of the sandbox to snapshot' })
   @IsString()
   sandboxId: string;

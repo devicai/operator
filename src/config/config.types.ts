@@ -1,4 +1,5 @@
 export interface ModuleConfig {
+  cluster?: import('../cluster/config').ClusterConfig;
   server: ServerConfig;
   database: DatabaseConfig;
   redis: RedisConfig;
@@ -13,6 +14,7 @@ export interface ModuleConfig {
   maintenance?: MaintenanceConfig;
   hotPool?: HotPoolConfig;
   ingress?: IngressConfig;
+  traffic?: import('./traffic').TrafficConfig;
   snapshots?: SnapshotsConfig;
   /** Trusted Operator browser image, selected by the host. */
   browser?: { image: string };
@@ -23,6 +25,8 @@ export interface ModuleConfig {
 export interface UploadsConfig {
   /** Max snapshot ZIP size in MiB. Default 512. */
   maxSnapshotZipMb?: number;
+  maxExpandedSnapshotMb?: number;
+  maxSnapshotEntries?: number;
   /** Max single-file upload size in MiB. Default 100. */
   maxFileMb?: number;
 }
@@ -220,6 +224,7 @@ export interface LoggingConfig {
  * regenerable caches.
  */
 export interface SnapshotsConfig {
+  s3?: S3Config;
   /** Scope used when a create request omits it. Default: 'full'. */
   defaultScope?: 'full' | 'workdir';
   /**
@@ -228,7 +233,7 @@ export interface SnapshotsConfig {
    *     charged to the tenant's quota, no uncompressed staging, restore needs
    *     only the universal gzip. Recommended default for a shared host.
    *   - 'zstd': sandbox emits a plain tar and the HOST compresses with Node's
-   *     zlib (smaller artifacts, but unmetered host CPU + transient staging;
+   *     zlib (smaller artifacts, but unmetered host CPU;
    *     restore also decompresses host-side so the base image needn't have
    *     zstd). Falls back to gzip if this Node build lacks zstd support.
    * Default: 'auto'.
@@ -448,6 +453,9 @@ export interface HotPoolHealthProbeConfig {
  * terminated upstream (Cloudflare / CDN / external LB).
  */
 export interface IngressConfig {
+  access?: 'signed' | 'public';
+  signingSecret?: string;
+  tokenTtlSeconds?: number;
   /** Master switch. When false, sandboxes are never published. */
   enabled: boolean;
   /**
@@ -489,7 +497,7 @@ export interface IngressConfig {
    * own `autoRestart: false`. Default true — a URL that silently 404s once the
    * sandbox stops is the behaviour this replaces.
    *
-   * Note this makes an unauthenticated request able to allocate a sandbox
+   * In public mode an unauthenticated request can allocate a sandbox
    * (memory, disk, a container). It is bounded by `resourceLimits` like any
    * other restore, and by `autoRestartTtlSeconds` below, but on a host whose
    * subdomains are guessable it is a lever worth knowing about.
@@ -514,4 +522,16 @@ export interface IngressConfig {
    * the visitor is asked to sit through. Default 120.
    */
   autoRestartTimeoutSeconds?: number;
+}
+
+export interface S3Config {
+  enabled: boolean;
+  bucket: string;
+  region?: string;
+  endpoint?: string;
+  forcePathStyle?: boolean;
+  prefix?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
 }

@@ -32,9 +32,8 @@ export class SnapshotRepository extends BaseRepository<SnapshotDocument> {
    * The snapshot served under a public subdomain, or null.
    *
    * Deliberately UNSCOPED: the caller is the ingress proxy resolving a hostname
-   * that arrived from the internet, where there is no tenant to scope by. The
-   * subdomain is the whole authorisation story here — the same as today, where
-   * anyone with the hostname reaches the sandbox behind it.
+   * that arrived from the internet. In signed mode the proxy authenticates the
+   * grant and the wake-up service checks the resolved snapshot identity.
    *
    * Two lookups because a snapshot's label has two possible sources:
    *  1. an explicit `slug`, indexed and unique — the fast, normal path;

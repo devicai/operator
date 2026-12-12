@@ -1,3 +1,9 @@
+import type { IncomingMessage } from 'node:http';
+import { CONFIG } from '../config/config.loader';
+import { ModuleConfig } from '../config/config.types';
+import { hasApiAccess } from '../guards/api-key.guard';
+import { SandboxRepository } from '../repositories/sandbox.repository';
+import { ExtensionScope } from '../interfaces';
 import {
   WebSocketGateway,
   OnGatewayConnection,
@@ -38,10 +44,25 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
 
   constructor(
     private readonly registry: SandboxRegistry,
+    @Inject(CONFIG) private readonly config: ModuleConfig,
+    private readonly sandboxRepo: SandboxRepository,
     @Inject(RUNTIME_PROVIDER) private readonly runtime: RuntimeProvider,
   ) {}
 
-  handleConnection(client: WebSocket) {
+  handleConnection(client: WebSocket, request: IncomingMessage) {
+    if (!request || !hasApiAccess(this.config, request.headers)) {
+      client.close(1008, 'Unauthorized');
+      return;
+    }
+    const scope: ExtensionScope = {};
+    for (const ext of this.config.extensions.properties) {
+      const value = request.headers[ext.headerName.toLowerCase()];
+      if (Array.isArray(value) || (ext.required && !value)) {
+        client.close(1008, 'Invalid scope');
+        return;
+      }
+      if (value) scope[ext.name] = value;
+    }
     this.logger.log('Terminal client connected');
 
     const timer = setInterval(() => {
@@ -60,8 +81,8 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       try {
         const msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString());
 
-        if (msg.type === 'attach' && msg.sandboxId) {
-          await this.attachToSandbox(client, msg.sandboxId);
+        if (msg.type === 'attach' && typeof msg.sandboxId === 'string' && msg.sandboxId) {
+          await this.attachToSandbox(client, msg.sandboxId, scope);
         } else if (msg.type === 'command' && msg.command) {
           await this.executeCommand(client, msg.command);
         }
@@ -93,9 +114,11 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
   }
 
-  private async attachToSandbox(client: WebSocket, sandboxId: string): Promise<void> {
-    const containerName = await this.registry.get(sandboxId);
-    if (!containerName) {
+  private async attachToSandbox(client: WebSocket, sandboxId: string, scope: ExtensionScope): Promise<void> {
+    const doc = await this.sandboxRepo.findOne({ sandboxId }, scope);
+    const containerName = doc?.status === 'running' && !doc.hotReserved
+      ? await this.registry.get(sandboxId) : null;
+    if (!containerName || containerName !== doc?.name) {
       this.send(client, { type: 'error', data: 'Sandbox not found or not running' });
       return;
     }

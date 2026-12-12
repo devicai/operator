@@ -1,4 +1,11 @@
-import { Inject, Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleInit,
+} from '@nestjs/common';
+import { signedUrl } from './signed-access';
 import { CONFIG } from '../config/config.loader';
 import { IngressConfig, ModuleConfig } from '../config/config.types';
 import {
@@ -41,6 +48,9 @@ export class IngressService implements OnModuleInit {
     if (!this.isEnabled()) return;
     // Deliberately not awaited: a slow or unreachable runtime must not hold up
     // the whole application boot, and every sandbox is repaired independently.
+    if (this.runtime.plan) {
+      this.runtime.onEnrolled = (id) => void this.republishRunningSandboxes(id);
+    }
     void this.republishRunningSandboxes();
   }
 
@@ -59,7 +69,7 @@ export class IngressService implements OnModuleInit {
    * Republishing is idempotent and also picks up an address that changed while
    * we were away.
    */
-  private async republishRunningSandboxes(): Promise<void> {
+  private async republishRunningSandboxes(workerId?: string): Promise<void> {
     let sandboxes: SandboxDocument[];
     try {
       sandboxes = await this.sandboxRepo.findPublished();
@@ -73,6 +83,7 @@ export class IngressService implements OnModuleInit {
 
     let repaired = 0;
     for (const sandbox of sandboxes) {
+      if (workerId && sandbox.metadata.workerId !== workerId) continue;
       try {
         const result = await this.publish(sandbox);
         if (result) {
@@ -130,6 +141,33 @@ export class IngressService implements OnModuleInit {
       }
     }
     return moved;
+  }
+
+  requiresToken(): boolean {
+    return this.isEnabled() && this.config.ingress?.access === 'signed';
+  }
+
+  signSandbox(sandbox: SandboxDocument) {
+    if (
+      !sandbox.subdomain ||
+      sandbox.status !== 'running' ||
+      sandbox.hotReserved
+    ) {
+      throw new ConflictException('Sandbox is not published');
+    }
+    return signedUrl(
+      this.config.ingress,
+      sandbox.subdomain,
+      'box-' + sandbox.sandboxId,
+    );
+  }
+
+  signSnapshot(snapshot: { slug?: string; snapshotId: string }) {
+    return signedUrl(
+      this.config.ingress,
+      subdomainForSnapshot(snapshot),
+      'snap-' + snapshot.snapshotId,
+    );
   }
 
   /** Whether the ingress feature is enabled in the loaded config. */
@@ -215,6 +253,7 @@ export class IngressService implements OnModuleInit {
       await this.registry.unpublish(sandbox.subdomain, sandbox.sandboxId);
     }
     const entry: IngressEntry = {
+      ...(sandbox.snapshotId ? { snapshotId: sandbox.snapshotId } : {}),
       sandboxId: sandbox.sandboxId,
       upstreamHost: address.host,
       upstreamPort: address.port,

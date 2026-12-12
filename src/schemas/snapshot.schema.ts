@@ -93,6 +93,9 @@ export class Snapshot {
   @Prop({ type: Object, default: {} })
   envVars: Record<string, string>;
 
+  @Prop({ enum: ['allow-all', 'deny-all'], default: 'allow-all' })
+  networkPolicy?: 'allow-all' | 'deny-all';
+
   @ApiProperty()
   @Prop({ type: Object, default: {} })
   ports: Record<string, number>;
@@ -174,6 +177,9 @@ export class Snapshot {
   @ApiProperty()
   @Prop({ required: true })
   snapshotPath: string;
+
+  @Prop({ type: Object })
+  remoteArtifact?: import('../snapshots/remote-snapshots').RemoteArtifact;
 
   @ApiProperty({
     description:

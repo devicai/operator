@@ -14,6 +14,7 @@ import type {
  */
 
 export interface RuntimeSandboxConfig {
+  allocation?: { owner: string; diskMib: number };
   browserEnabled?: boolean;
   name: string;
   image: string;
@@ -23,6 +24,7 @@ export interface RuntimeSandboxConfig {
   env: Record<string, string>;
   /** hostPort -> guestPort */
   ports?: Record<string, number>;
+  exposedHttpPort?: number;
   networkPolicy?: 'allow-all' | 'deny-all';
   /**
    * Image that `diff()` must treat as the starting point, when that is NOT the
@@ -213,6 +215,10 @@ export interface RuntimeSandbox {
   /** Write a file to the sandbox filesystem (creates parents if needed). */
   writeFile(path: string, content: Buffer): Promise<void>;
 
+  /** Optional streaming archive transport. No intermediate guest archive. */
+  captureArchive?(command: string, dest: string, transform?: import('stream').Transform): Promise<void>;
+  extractArchive?(command: string, src: string, transform?: import('stream').Transform): Promise<void>;
+
   /** Copy a single file out of the sandbox to the host filesystem. */
   copyToHost(guestPath: string, hostPath: string): Promise<void>;
 
@@ -243,6 +249,14 @@ export interface SandboxAddress {
 }
 
 export interface RuntimeProvider {
+  onEnrolled?: (id: string) => void;
+  plan?: import('../cluster/controller').ControllerRuntime['plan'];
+  cancel?(name: string): void;
+  workers?: import('../cluster/controller').ControllerRuntime['workers'];
+  tunnel?: import('../cluster/controller').ControllerRuntime['tunnel'];
+  storePinned?: import('../cluster/controller').ControllerRuntime['storePinned'];
+  readPinned?: import('../cluster/controller').ControllerRuntime['readPinned'];
+  deletePinned?: import('../cluster/controller').ControllerRuntime['deletePinned'];
   /** Create + start a new sandbox. The returned object is already running. */
   create(config: RuntimeSandboxConfig): Promise<RuntimeSandbox>;
 
@@ -257,10 +271,7 @@ export interface RuntimeProvider {
    * and an internal port (the port a service inside the sandbox listens on).
    * Returns null if the sandbox does not exist or the port is not reachable.
    */
-  getAddress(
-    name: string,
-    internalPort: number,
-  ): Promise<SandboxAddress | null>;
+  getAddress(name: string, internalPort: number): Promise<SandboxAddress | null>;
 
   /**
    * Optional: ensure the calling process can reach this sandbox over the
