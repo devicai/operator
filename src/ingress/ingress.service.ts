@@ -1,4 +1,11 @@
-import { Inject, Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleInit,
+} from '@nestjs/common';
+import { signedUrl } from './signed-access';
 import { CONFIG } from '../config/config.loader';
 import { IngressConfig, ModuleConfig } from '../config/config.types';
 import {
@@ -132,6 +139,33 @@ export class IngressService implements OnModuleInit {
     return moved;
   }
 
+  requiresToken(): boolean {
+    return this.isEnabled() && this.config.ingress?.access === 'signed';
+  }
+
+  signSandbox(sandbox: SandboxDocument) {
+    if (
+      !sandbox.subdomain ||
+      sandbox.status !== 'running' ||
+      sandbox.hotReserved
+    ) {
+      throw new ConflictException('Sandbox is not published');
+    }
+    return signedUrl(
+      this.config.ingress,
+      sandbox.subdomain,
+      'box-' + sandbox.sandboxId,
+    );
+  }
+
+  signSnapshot(snapshot: { slug?: string; snapshotId: string }) {
+    return signedUrl(
+      this.config.ingress,
+      subdomainForSnapshot(snapshot),
+      'snap-' + snapshot.snapshotId,
+    );
+  }
+
   /** Whether the ingress feature is enabled in the loaded config. */
   isEnabled(): boolean {
     return Boolean(this.config.ingress?.enabled);
@@ -215,6 +249,7 @@ export class IngressService implements OnModuleInit {
       await this.registry.unpublish(sandbox.subdomain, sandbox.sandboxId);
     }
     const entry: IngressEntry = {
+      ...(sandbox.snapshotId ? { snapshotId: sandbox.snapshotId } : {}),
       sandboxId: sandbox.sandboxId,
       upstreamHost: address.host,
       upstreamPort: address.port,

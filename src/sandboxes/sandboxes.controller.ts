@@ -1,5 +1,7 @@
+import { IngressService } from '../ingress/ingress.service';
 import {
   Controller,
+  Header,
   Get,
   Post,
   Delete,
@@ -40,7 +42,7 @@ function parseBoolQuery(value?: string): boolean | undefined {
 @ApiTags('Sandboxes')
 @Controller('sandboxes')
 export class SandboxesController {
-  constructor(private readonly service: SandboxesService) {}
+  constructor(private readonly service: SandboxesService, private readonly ingress: IngressService) {}
 
   @Get()
   @ApiOperation({
@@ -75,7 +77,7 @@ export class SandboxesController {
   })
   @ApiQuery({ name: 'browserEnabled', required: false, type: Boolean })
   @ApiQuery({ name: 'sortBy', required: false, enum: ['activity', 'created'] })
-  findAll(
+  async findAll(
     @Req() req: any,
     @Query('limit') limit?: number,
     @Query('offset') offset?: number,
@@ -86,7 +88,7 @@ export class SandboxesController {
     @Query('sortBy') sortBy?: 'activity' | 'created',
     @Query('browserEnabled') browserEnabled?: string,
   ) {
-    return this.service.findAll(req.extensionScope ?? {}, {
+    const page = await this.service.findAll(req.extensionScope ?? {}, {
       limit: limit ? Number(limit) : undefined,
       offset: offset ? Number(offset) : undefined,
       status,
@@ -96,12 +98,28 @@ export class SandboxesController {
       browserEnabled: parseBoolQuery(browserEnabled),
       sortBy: sortBy === 'created' ? 'created' : 'activity',
     });
+    if (!this.ingress.requiresToken()) return page;
+    return {
+      ...page,
+      data: page.data.map(doc => ({
+        ...(typeof doc.toObject === 'function' ? doc.toObject() : doc),
+        publicUrlRequiresToken: true,
+      })),
+    };
   }
 
   @Get('by-binding/:bindingId')
   @ApiOperation({ summary: 'Get sandbox by binding ID' })
   findByBinding(@Param('bindingId') bindingId: string, @Req() req: any) {
     return this.service.findByBinding(bindingId, req.extensionScope ?? {});
+  }
+
+  @Post(':id/signed-url')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Issue a temporary HTTPS link for this sandbox' })
+  async signedUrl(@Param('id') id: string, @Req() req: any) {
+    const doc = await this.service.findById(id, req.extensionScope ?? {});
+    return this.ingress.signSandbox(doc);
   }
 
   @Get(':id')

@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsString, IsOptional, IsNumber, IsObject, Min, Max } from 'class-validator';
+import { IsIn, IsString, IsOptional, IsNumber, IsObject, Min, Max } from 'class-validator';
 
 export class CreateSandboxProfileDto {
   @ApiProperty()
@@ -58,6 +58,6 @@ export class CreateSandboxProfileDto {
 
   @ApiPropertyOptional({ default: 'allow-all' })
   @IsOptional()
-  @IsString()
+  @IsIn(['allow-all', 'deny-all'])
   networkPolicy?: string;
 }

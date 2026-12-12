@@ -1,5 +1,6 @@
 import {
   Controller,
+  Header,
   Get,
   Post,
   Patch,
@@ -73,6 +74,14 @@ export class SnapshotsController {
     @Req() req: any,
   ) {
     return this.service.importFromZip(file, dto, req.extensionScope ?? {});
+  }
+
+  @Post(':id/signed-url')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Issue a temporary HTTPS link for this snapshot' })
+  async signedUrl(@Param('id') id: string, @Req() req: any) {
+    const doc = await this.service.findById(id, req.extensionScope ?? {});
+    return this.ingress!.signSnapshot(doc);
   }
 
   @Get(':id')
@@ -170,7 +179,9 @@ export class SnapshotsController {
   private withPublicUrl(doc: any): any {
     const plain = typeof doc?.toObject === 'function' ? doc.toObject() : doc;
     const publicUrl = this.ingress?.publicUrlForSnapshot(plain) ?? null;
-    return publicUrl ? { ...plain, publicUrl } : plain;
+    return publicUrl ? {
+      ...plain, publicUrl, publicUrlRequiresToken: this.ingress?.requiresToken(),
+    } : plain;
   }
 
   @Delete(':id')

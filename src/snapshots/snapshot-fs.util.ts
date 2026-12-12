@@ -161,6 +161,9 @@ export function partitionChanges(
       excludedCount++;
       continue;
     }
+    if (/[\r\n\0]/.test(c.path) || c.path.split('/').includes('..')) {
+      throw new Error('Unrepresentable path in the snapshot manifest');
+    }
     if (c.kind === 'D') deletes.push(c.path);
     else present.push(c.path.replace(/^\/+/, '')); // relative to /
   }
@@ -177,7 +180,7 @@ export function sh(value: string): string {
  * is not a concrete absolute path (no root, no relative, no traversal).
  */
 export function isSafeDeletePath(p: string): boolean {
-  if (typeof p !== 'string' || !p.startsWith('/') || p.split('/').includes('..'))
+  if (typeof p !== 'string' || /[\r\n\0]/.test(p) || !p.startsWith('/') || p.split('/').includes('..'))
     return false;
   const target = posix.normalize(p).replace(/\/$/, '');
   return target !== '' && !DOCKER_NETWORK_FILES.includes(target);

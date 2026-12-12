@@ -142,7 +142,9 @@ describe('DockerRuntimeProvider', () => {
       createContainer.mockResolvedValue(containerWithExec);
       getContainer.mockReturnValue({ inspect: jest.fn().mockRejectedValue({ statusCode: 404 }) });
 
-      const provider = await buildProvider();
+      const config = buildConfig();
+      config.runtime.docker!.allowHostPortPublishing = true;
+      const provider = await buildProvider(config);
       await provider.create({
         name: 'sandbox-abc',
         image: 'node:24',

@@ -112,6 +112,8 @@ describe('isSafeDeletePath', () => {
     expect(isSafeDeletePath('relative/x')).toBe(false);
     expect(isSafeDeletePath('/a/../../etc')).toBe(false);
     expect(isSafeDeletePath('')).toBe(false);
+    expect(isSafeDeletePath('/workspace/name\n/other')).toBe(false);
+    expect(() => partitionChanges([{ path: '/bad\nname', kind: 'A' }], () => false)).toThrow('manifest');
   });
 });
 

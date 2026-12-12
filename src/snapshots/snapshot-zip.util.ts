@@ -113,10 +113,11 @@ export function isUnsafeZipEntryName(name: string): boolean {
 export async function zipToTarGz(
   zipPath: string,
   destTarGzPath: string,
+  limits = { bytes: 2048 * 1024 ** 2, entries: 100000 },
 ): Promise<{ files: number }> {
   const pack = tar.pack();
   const gzip = zlib.createGzip({ level: 6 });
-  const pipelineDone = pipeline(pack, gzip, createWriteStream(destTarGzPath));
+  let expanded = 0;
 
   const zipfile: yauzl.ZipFile = await new Promise((res, rej) =>
     yauzl.open(zipPath, { lazyEntries: true }, (err, zf) =>
@@ -124,7 +125,9 @@ export async function zipToTarGz(
     ),
   );
 
+  const pipelineDone = pipeline(pack, gzip, createWriteStream(destTarGzPath, { mode: 0o600 }));
   let files = 0;
+  let entries = 0;
   const walk = new Promise<void>((resolve, reject) => {
     let failed = false;
     const fail = (err: Error) => {
@@ -138,6 +141,10 @@ export async function zipToTarGz(
     };
 
     zipfile.on('entry', (entry: yauzl.Entry) => {
+      expanded += entry.uncompressedSize;
+      if (++entries > limits.entries || expanded > limits.bytes) {
+        return fail(new Error('ZIP exceeds the expanded snapshot limits'));
+      }
       const name = entry.fileName;
       if (isUnsafeZipEntryName(name)) {
         return fail(new Error(`unsafe path in ZIP entry: ${name}`));
@@ -176,7 +183,10 @@ export async function zipToTarGz(
     zipfile.readEntry();
   });
 
-  await walk;
-  await pipelineDone;
+  try {
+    await Promise.all([walk, pipelineDone]);
+  } finally {
+    zipfile.close();
+  }
   return { files };
 }

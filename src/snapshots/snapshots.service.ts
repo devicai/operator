@@ -1,8 +1,10 @@
+import { ArtifactLease, RemoteSnapshots } from './remote-snapshots';
 import {
   Injectable,
   Inject,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
   BadRequestException,
   ConflictException,
   OnModuleInit,
@@ -168,6 +170,60 @@ export interface PersistOptions {
 @Injectable()
 export class SnapshotsService implements OnModuleInit {
   private readonly logger = new Logger(SnapshotsService.name);
+  private readonly remote?: RemoteSnapshots;
+
+  onModuleDestroy() {
+    this.remote?.close();
+  }
+
+  private requireRemote() {
+    if (!this.remote) throw new Error('Remote snapshot storage is not configured');
+    return this.remote;
+  }
+
+  private async acquireArtifact(snapshot: SnapshotDocument): Promise<ArtifactLease> {
+    if (snapshot.remoteArtifact) {
+      try {
+        return await this.requireRemote().acquire(snapshot.remoteArtifact);
+      } catch {
+        throw new ServiceUnavailableException('Remote snapshot is unavailable or failed integrity verification');
+      }
+    }
+    const path = this.resolveSnapshotPath(snapshot.snapshotPath);
+    if (!existsSync(path)) throw new BadRequestException('Snapshot file not found on disk');
+    return { path, release: async () => undefined };
+  }
+
+  private async stageCapture(tmp: string, target: string, snapshotId: string) {
+    if (!this.remote) return { sizeBytes: this.commitCapture(tmp, target) };
+    const remoteArtifact = await this.remote.upload(snapshotId, tmp);
+    return { sizeBytes: remoteArtifact.size, remoteArtifact };
+  }
+
+  private scheduleImage(snapshot: SnapshotDocument, tmp: string) {
+    if (!this.remote || !snapshot.remoteArtifact) {
+      this.imageService.scheduleBuild(snapshot);
+      return;
+    }
+    // A remote capture is already durable. Keep its temporary bytes only
+    // while the optional image builder or concurrent restores need them.
+    if (!this.imageService.isEnabled() || snapshot.browserEnabled) {
+      this.discardCapture(tmp);
+      return;
+    }
+    try {
+      void this.remote.seed(snapshot.remoteArtifact, tmp).then(async lease => {
+        try {
+          await this.imageService.build(snapshot);
+        } finally {
+          await lease.release();
+        }
+      }).catch(() => this.logger.warn('Remote snapshot cache build failed'));
+    } catch {
+      this.discardCapture(tmp);
+      this.logger.warn('Could not retain temporary snapshot for the image cache');
+    }
+  }
 
   constructor(
     private readonly snapshotRepo: SnapshotRepository,
@@ -180,6 +236,9 @@ export class SnapshotsService implements OnModuleInit {
     @Optional() private readonly ingressService?: IngressService,
     @Optional() private readonly wakeupService?: SandboxWakeupService,
   ) {
+    if (config.snapshots?.s3?.enabled) {
+      this.remote = new RemoteSnapshots(config.snapshots.s3, SNAPSHOTS_DIR);
+    }
     if (!existsSync(SNAPSHOTS_DIR)) {
       mkdirSync(SNAPSHOTS_DIR, { recursive: true });
     }
@@ -193,15 +252,22 @@ export class SnapshotsService implements OnModuleInit {
     containerName: string,
     snapshot: SnapshotDocument,
   ): Promise<void> {
-    const onDiskPath = this.resolveSnapshotPath(snapshot.snapshotPath);
-    if (!existsSync(onDiskPath)) {
-      throw new BadRequestException('Snapshot file not found on disk');
-    }
     const handle = await this.runtime.get(containerName);
     if (!handle) {
       throw new Error(`container ${containerName} is not reachable`);
     }
     const sandbox = await handle.connect();
+    const lease = await this.acquireArtifact(snapshot);
+    try {
+      await this.extractArtifact(sandbox, snapshot, containerName, lease.path);
+    } finally {
+      await lease.release();
+    }
+  }
+
+  private async extractArtifact(
+    sandbox: RuntimeSandbox, snapshot: SnapshotDocument, containerName: string, onDiskPath: string,
+  ) {
     const scope: SnapshotScope = (snapshot.scope as SnapshotScope) ?? 'workdir';
     const codec: Codec = (snapshot.compression as Codec) ?? 'gzip';
 
@@ -400,7 +466,7 @@ export class SnapshotsService implements OnModuleInit {
    *     shared host.
    *   - 'zstd' (opt-in): the sandbox emits a plain tar and the HOST compresses
    *     it with Node's zlib. Smaller artifacts, but the CPU runs unmetered on
-   *     the shared host with a transient uncompressed staging file. Restore
+   *     the shared host. Docker streams the tar through the compressor. Restore
    *     decompresses host-side too, so the base image never needs zstd.
    * 'auto' resolves to gzip (the safe default for a multitenant host).
    */
@@ -464,6 +530,7 @@ export class SnapshotsService implements OnModuleInit {
         memoryMib: sandboxDoc.memoryMib,
         envVars: sandboxDoc.envVars ?? {},
         ports: sandboxDoc.ports ?? {},
+        networkPolicy: sandboxDoc.networkPolicy ?? 'allow-all',
         exposedHttpPort: sandboxDoc.exposedHttpPort,
         snapshotPath,
         sizeBytes: 0,
@@ -547,14 +614,15 @@ export class SnapshotsService implements OnModuleInit {
         );
       }
 
-      const sizeBytes = this.commitCapture(tmpPath, snapshotPath);
+      const artifact = await this.stageCapture(tmpPath, snapshotPath, snapshotId);
+      const { sizeBytes } = artifact;
 
       const updated = await this.snapshotRepo.updateById(
         (doc as any)._id.toString(),
         {
           $set: {
             status: SnapshotStatus.READY,
-            sizeBytes,
+            ...artifact,
             ...(captureScope === 'full'
               ? {
                   'metadata.deletes': this.capDeletes(deletes),
@@ -575,7 +643,7 @@ export class SnapshotsService implements OnModuleInit {
       // Background: the tarball above is the artifact of record and the
       // snapshot is already usable. The image only makes the next restore
       // faster, so nobody waits for it.
-      this.imageService.scheduleBuild(updated!);
+      this.scheduleImage(updated!, tmpPath);
 
       return updated!;
     } catch (err) {
@@ -786,8 +854,11 @@ export class SnapshotsService implements OnModuleInit {
       }
     }
 
-    const onDiskPath = this.resolveSnapshotPath(snapshot.snapshotPath);
-    if (!existsSync(onDiskPath)) {
+
+    if (snapshot.remoteArtifact && !this.remote) {
+      throw new ServiceUnavailableException('Remote snapshot storage is not configured');
+    }
+    if (!snapshot.remoteArtifact && !snapshot.imageRef && !existsSync(this.resolveSnapshotPath(snapshot.snapshotPath))) {
       throw new BadRequestException('Snapshot file not found on disk');
     }
 
@@ -795,8 +866,6 @@ export class SnapshotsService implements OnModuleInit {
     // they are workdir-only tarballs, so default reads to 'workdir'.
     const restoreScope: SnapshotScope =
       (snapshot.scope as SnapshotScope) ?? 'workdir';
-    const codec: Codec = (snapshot.compression as Codec) ?? 'gzip';
-
     const defaults = this.config.defaults;
     const sandboxId = nanoid(12);
     const containerName = `sandbox-${sandboxId}`;
@@ -858,6 +927,7 @@ export class SnapshotsService implements OnModuleInit {
         cpus: dto.cpus ?? snapshot.cpus,
         memoryMib: restoreMemoryMib,
         envVars: snapshot.envVars ?? {},
+        networkPolicy: snapshot.networkPolicy ?? 'allow-all',
         ports,
         exposedHttpPort,
         ttlSeconds,
@@ -891,6 +961,7 @@ export class SnapshotsService implements OnModuleInit {
     // version, which turns the restore into a plain container create. Checked
     // per restore rather than cached: the image may have been evicted to keep
     // the cache under its cap, or pruned out of band.
+    let artifact: Promise<ArtifactLease> | undefined;
     let allocatingRuntime = false;
     let sandbox: RuntimeSandbox;
     try {
@@ -921,6 +992,15 @@ export class SnapshotsService implements OnModuleInit {
       const fromImage =
         !snapshot.browserEnabled &&
         (await this.imageService.isUsable(snapshot));
+      if (!fromImage) {
+        if ((snapshot.tarballVersion ?? snapshot.persistVersion ?? 0) < (snapshot.persistVersion ?? 0)) {
+          throw new ConflictException('Latest snapshot archive is still pending');
+        }
+        // Overlap cold downloads with container creation. Observe rejection
+        // immediately, then await it before unpacking or publishing the route.
+        artifact = this.acquireArtifact(snapshot);
+        void artifact.catch(() => undefined);
+      }
       allocatingRuntime = true;
       sandbox = await this.runtime.create({
         name: containerName,
@@ -931,7 +1011,8 @@ export class SnapshotsService implements OnModuleInit {
         memoryMib: restoreMemoryMib,
         env: snapshot.envVars ?? {},
         ports,
-        networkPolicy: 'allow-all',
+        exposedHttpPort,
+        networkPolicy: snapshot.networkPolicy ?? 'allow-all',
         // The container now starts from base+content, but this sandbox's own
         // snapshots must still be diffs against the base alone. Without this
         // the next capture would record only what changed after the restore,
@@ -941,24 +1022,8 @@ export class SnapshotsService implements OnModuleInit {
       });
       await this.registry.register(sandboxId, containerName, ttlSeconds);
 
-      if (!fromImage) {
-        if (restoreScope === 'full') {
-          await this.restoreFull(
-            sandbox,
-            snapshot.workdir,
-            sandboxId,
-            onDiskPath,
-            codec,
-            (snapshot.metadata?.deletes as string[]) ?? [],
-          );
-        } else {
-          await this.restoreWorkdir(
-            sandbox,
-            snapshot.workdir,
-            sandboxId,
-            onDiskPath,
-          );
-        }
+      if (artifact) {
+        await this.extractArtifact(sandbox, snapshot, sandboxId, (await artifact).path);
       } else {
         await this.imageService.markUsed(snapshot);
       }
@@ -1006,6 +1071,8 @@ export class SnapshotsService implements OnModuleInit {
         );
       }
       throw err;
+    } finally {
+      await artifact?.then(lease => lease.release()).catch(() => undefined);
     }
 
     // Bring the snapshot's service back up.
@@ -1277,6 +1344,7 @@ export class SnapshotsService implements OnModuleInit {
       ),
     );
 
+    if (doc.remoteArtifact) await this.requireRemote().delete(doc.remoteArtifact);
     const onDiskPath = this.resolveSnapshotPath(doc.snapshotPath);
     try {
       if (existsSync(onDiskPath)) {
@@ -1312,13 +1380,9 @@ export class SnapshotsService implements OnModuleInit {
       );
     }
 
-    const onDisk = this.resolveSnapshotPath(doc.snapshotPath);
-    if (!existsSync(onDisk)) {
-      throw new NotFoundException(
-        `Snapshot ${doc.snapshotId} artifact not found on disk`,
-      );
+    if ((doc.tarballVersion ?? doc.persistVersion ?? 0) < (doc.persistVersion ?? 0)) {
+      throw new ConflictException('Latest snapshot archive is still pending');
     }
-
     const codec: Codec = doc.compression === 'zstd' ? 'zstd' : 'gzip';
     if (
       codec === 'zstd' &&
@@ -1329,8 +1393,9 @@ export class SnapshotsService implements OnModuleInit {
       );
     }
 
-    const { outputStream, done } = tarballToZipStream(onDisk, codec);
-    done
+    const lease = await this.acquireArtifact(doc);
+    const { outputStream, done } = tarballToZipStream(lease.path, codec);
+    done.finally(() => lease.release())
       .then(({ files, skipped }) => {
         if (skipped > 0) {
           this.logger.warn(
@@ -1364,13 +1429,16 @@ export class SnapshotsService implements OnModuleInit {
       throw new BadRequestException("multipart field 'file' is required");
     }
 
-    await this.resourceUsage.assertDiskAvailable();
-
     const snapshotId = nanoid(12);
     const snapshotPath = join(SNAPSHOTS_DIR, `${snapshotId}.tar.gz`);
 
     try {
-      const { files } = await zipToTarGz(file.path, snapshotPath);
+      await this.resourceUsage.assertDiskAvailable();
+      const { files } = await zipToTarGz(file.path, snapshotPath, {
+        bytes: (this.config.uploads?.maxExpandedSnapshotMb ?? 2048) * 1024 ** 2,
+        entries: this.config.uploads?.maxSnapshotEntries ?? 100000,
+      });
+      const remoteArtifact = await this.remote?.upload(snapshotId, snapshotPath);
 
       let sizeBytes = 0;
       try {
@@ -1393,6 +1461,7 @@ export class SnapshotsService implements OnModuleInit {
           envVars: {},
           ports: {},
           snapshotPath,
+          remoteArtifact,
           sizeBytes,
           metadata: {
             importedFromZip: true,
@@ -1403,6 +1472,7 @@ export class SnapshotsService implements OnModuleInit {
         scope,
       );
 
+      if (remoteArtifact) this.discardCapture(snapshotPath);
       this.logger.log(
         `Snapshot ${snapshotId} imported from ZIP '${file.originalname}' (${files} files, ${sizeBytes} bytes)`,
       );
@@ -1553,14 +1623,9 @@ export class SnapshotsService implements OnModuleInit {
 
     // Always write to the canonical (current) location even if the snapshot
     // was originally created under the legacy path.
-    const targetPath = snapshotDoc.snapshotPath.includes(
-      '/.microsandbox/snapshots/',
-    )
-      ? snapshotDoc.snapshotPath.replace(
-          '/.microsandbox/snapshots/',
-          '/.devic-sandbox/snapshots/',
-        )
-      : snapshotDoc.snapshotPath;
+    const targetPath = this.remote
+      ? join(SNAPSHOTS_DIR, snapshotDoc.snapshotId + '.' + this.extFor(persistScope, codec))
+      : snapshotDoc.snapshotPath.replace('/.microsandbox/snapshots/', '/.devic-sandbox/snapshots/');
     const tmpPath = this.tempCapturePath(targetPath, sandboxDoc.sandboxId);
 
     try {
@@ -1582,7 +1647,8 @@ export class SnapshotsService implements OnModuleInit {
       // Seal the writable layer instead of walking, tarring and replaying it.
       // Returns null when it declines or fails, and the tarball path below runs
       // exactly as it always has — the artifact of record is never at risk.
-      const committed = await this.persistByCommit(
+      if (snapshotDoc.remoteArtifact) this.requireRemote();
+      const committed = this.remote ? null : await this.persistByCommit(
         snapshotDoc,
         sandboxDoc,
         sandbox,
@@ -1621,28 +1687,14 @@ export class SnapshotsService implements OnModuleInit {
         );
       }
 
-      // The previous artifact stays readable until this rename: anything that
-      // restored (with force) while we were capturing got a whole tarball.
-      const sizeBytes = this.commitCapture(tmpPath, targetPath);
+      const artifact = await this.stageCapture(tmpPath, targetPath, snapshotDoc.snapshotId);
+      const { sizeBytes } = artifact;
 
-      // If we migrated the path, drop the legacy file to avoid drift.
-      if (
-        targetPath !== snapshotDoc.snapshotPath &&
-        existsSync(snapshotDoc.snapshotPath)
-      ) {
-        try {
-          unlinkSync(snapshotDoc.snapshotPath);
-        } catch {}
-      }
-
-      // `sizeBytes` comes from the commit above: it measures the file that was
-      // actually renamed into place, not whatever happens to be at the path by
-      // the time we look.
       const persisted = await this.snapshotRepo.updateById(
         (snapshotDoc as any)._id.toString(),
         {
           $set: {
-            sizeBytes,
+            ...artifact,
             snapshotPath: targetPath,
             'metadata.lastPersistedFrom': sandboxDoc.sandboxId,
             'metadata.lastPersistedAt': new Date().toISOString(),
@@ -1670,6 +1722,15 @@ export class SnapshotsService implements OnModuleInit {
         {},
       );
 
+      if (!persisted) throw new Error('Snapshot disappeared during save');
+      // Release the previous generation only after publishing the new pointer.
+      if (snapshotDoc.remoteArtifact) {
+        await this.requireRemote().delete(snapshotDoc.remoteArtifact).catch(() =>
+          this.logger.warn('Could not retire the previous remote snapshot generation'),
+        );
+      } else if (this.remote || targetPath !== snapshotDoc.snapshotPath) {
+        this.discardCapture(snapshotDoc.snapshotPath);
+      }
       this.logger.log(
         `Snapshot ${snapshotDoc.snapshotId} updated from sandbox ${sandboxDoc.sandboxId} (${(sizeBytes / 1024).toFixed(1)} KB)`,
       );
@@ -1683,7 +1744,7 @@ export class SnapshotsService implements OnModuleInit {
       // Only now, with the tarball renamed into place, can a rebuild publish an
       // image: it replays the artifact of record, so scheduling it any earlier
       // would bake the PREVIOUS capture under the new persistVersion.
-      if (persisted) this.imageService.scheduleBuild(persisted);
+      this.scheduleImage(persisted, tmpPath);
       return 'saved';
     } catch (err) {
       const message = (err as Error).message;
@@ -2106,6 +2167,11 @@ export class SnapshotsService implements OnModuleInit {
     id: string,
     hostPath: string,
   ): Promise<void> {
+    if (sandbox.captureArchive) {
+      return sandbox.captureArchive(
+        `tar czf - --exclude='./.devic-runtime-*' -C ${sh(workdir)} .; rc=$?; [ "$rc" -le 1 ]`, hostPath,
+      );
+    }
     const guestTarPath = `${workdir}/.devic-runtime-snapshot-${id}.tar.gz`;
 
     // No `--warning=no-file-changed`: that flag is GNU-only and busybox tar
@@ -2114,7 +2180,7 @@ export class SnapshotsService implements OnModuleInit {
     // warning to stderr instead, which is harmless; the code-1 exit it triggers
     // is tolerated below.
     const tarResult = await sandbox.exec(
-      `tar czf ${guestTarPath} --exclude='./.devic-runtime-*' -C ${workdir} . && [ -s ${guestTarPath} ]`,
+      `tar czf ${sh(guestTarPath)} --exclude='./.devic-runtime-*' -C ${sh(workdir)} . && [ -s ${sh(guestTarPath)} ]`,
     );
 
     if (tarResult.code >= 2) {
@@ -2124,7 +2190,7 @@ export class SnapshotsService implements OnModuleInit {
     }
 
     await sandbox.copyToHost(guestTarPath, hostPath);
-    await sandbox.exec(`rm -f ${guestTarPath}`);
+    await sandbox.exec(`rm -f ${sh(guestTarPath)}`);
   }
 
   /**
@@ -2143,7 +2209,7 @@ export class SnapshotsService implements OnModuleInit {
   ): string {
     return [
       `if tar --version 2>/dev/null | grep -qi 'GNU tar'; then`,
-      `  ( tar --no-recursion -T ${sh(listPath)} ${outputArgs} ; echo $? > ${sh(rcPath)} )`,
+      `  ( tar --no-recursion --verbatim-files-from -T ${sh(listPath)} ${outputArgs} ; echo $? > ${sh(rcPath)} )`,
       `else`,
       `  while IFS= read -r p; do if [ -d "/$p" ] && [ ! -L "/$p" ]; then :; else printf '%s\\n' "$p"; fi; done < ${sh(listPath)} > ${sh(filesPath)}`,
       `  ( tar -T ${sh(filesPath)} ${outputArgs} ; echo $? > ${sh(rcPath)} )`,
@@ -2204,6 +2270,30 @@ export class SnapshotsService implements OnModuleInit {
     );
 
     const cleanupCmd = `rm -f ${sh(listPath)} ${sh(filesPath)} ${sh(rcPath)}`;
+
+    if (sandbox.captureArchive) {
+      // gzip is metered inside the sandbox. zstd runs on the host without
+      // staging a raw tar in either filesystem.
+      const tar = this.tarEmitBlock(listPath, filesPath, rcPath, '-cf -');
+      const command = [
+        'set -u',
+        'cd / || exit 90',
+        codec === 'gzip' ? `{ ${tar} ; } | gzip -c || exit 91` : tar,
+        `rc=$(cat ${sh(rcPath)} 2>/dev/null || echo 99)`,
+        '[ "$rc" -le 1 ]',
+      ].join('\n');
+      try {
+        await sandbox.captureArchive(command, hostPath, codec === 'zstd'
+          ? (zlib as any).createZstdCompress({ params: { [(zlib as any).constants.ZSTD_c_compressionLevel]: 3 } })
+          : undefined);
+      } finally {
+        await sandbox.exec(cleanupCmd).catch(() => undefined);
+      }
+      return {
+        deletes: safeDeletes,
+        stats: { changed: present.length, deleted: safeDeletes.length, excluded: excludedCount, codec, where: 'stream' },
+      };
+    }
 
     if (codec === 'gzip') {
       // Stream tar -> gzip in one pass; no uncompressed staging. The compound
@@ -2439,6 +2529,9 @@ export class SnapshotsService implements OnModuleInit {
     sandboxId: string,
     onDiskPath: string,
   ): Promise<void> {
+    if (sandbox.extractArchive && (await sandbox.exec('id -u')).stdout.trim() === '0') {
+      return sandbox.extractArchive(this.extractCommand('-', workdir, '-xzf'), onDiskPath);
+    }
     const guestTarPath = `${workdir}/.devic-runtime-restore-${sandboxId}.tar.gz`;
     await sandbox.copyFromHost(onDiskPath, guestTarPath);
 
@@ -2474,6 +2567,21 @@ export class SnapshotsService implements OnModuleInit {
       ? `if [ -f ${sh(delListPath)} ]; then while IFS= read -r p; do case "$p" in /|"") ;; *) rm -rf "$p";; esac; done < ${sh(delListPath)}; rm -f ${sh(delListPath)}; fi`
       : ':';
 
+    // Non-root restores may need a second tar pass to verify directory
+    // ownership and read-only files, so retain the seekable path for them.
+    if (sandbox.extractArchive && (await sandbox.exec('id -u')).stdout.trim() === '0') {
+      await sandbox.extractArchive(
+        this.extractCommand('-', '/', codec === 'gzip' ? '-xzpf' : '-xpf'),
+        onDiskPath,
+        codec === 'zstd' ? (zlib as any).createZstdDecompress() : undefined,
+      );
+      if (safe.length) {
+        await sandbox.writeFile(delListPath, Buffer.from(safe.join('\n') + '\n'));
+        const result = await sandbox.exec(deletesCmd);
+        if (result.code !== 0) throw new Error('Snapshot deletion replay failed');
+      }
+      return;
+    }
     const runExtract = async (guestTarPath: string, tarFlags: string) => {
       if (safe.length) {
         await sandbox.writeFile(

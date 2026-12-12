@@ -233,8 +233,8 @@ describe('IngressProxyServer — dormant subdomains', () => {
 
       const res = await get('/', BROWSER);
 
-      expect(registry.unpublish).toHaveBeenCalledWith('my-app');
-      expect(wakeup.wake).toHaveBeenCalledWith('my-app');
+      expect(registry.unpublish).toHaveBeenCalledWith('my-app', expect.any(String));
+      expect(wakeup.wake).toHaveBeenCalledWith('my-app', undefined);
       expect(res.status).toBe(503);
       expect(res.body).toContain('Starting this sandbox');
     });
@@ -245,7 +245,7 @@ describe('IngressProxyServer — dormant subdomains', () => {
 
       const res = await get('/', BROWSER);
 
-      expect(registry.unpublish).toHaveBeenCalledWith('my-app');
+      expect(registry.unpublish).toHaveBeenCalledWith('my-app', expect.any(String));
       expect(res.status).toBe(404);
     });
 
@@ -274,7 +274,7 @@ describe('IngressProxyServer — dormant subdomains', () => {
 
       await get('/', BROWSER);
 
-      expect(registry.unpublish).toHaveBeenCalledWith('my-app');
+      expect(registry.unpublish).toHaveBeenCalledWith('my-app', expect.any(String));
     });
   });
 

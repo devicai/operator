@@ -23,6 +23,7 @@ export interface RuntimeSandboxConfig {
   env: Record<string, string>;
   /** hostPort -> guestPort */
   ports?: Record<string, number>;
+  exposedHttpPort?: number;
   networkPolicy?: 'allow-all' | 'deny-all';
   /**
    * Image that `diff()` must treat as the starting point, when that is NOT the
@@ -212,6 +213,10 @@ export interface RuntimeSandbox {
 
   /** Write a file to the sandbox filesystem (creates parents if needed). */
   writeFile(path: string, content: Buffer): Promise<void>;
+
+  /** Optional streaming archive transport. No intermediate guest archive. */
+  captureArchive?(command: string, dest: string, transform?: import('stream').Transform): Promise<void>;
+  extractArchive?(command: string, src: string, transform?: import('stream').Transform): Promise<void>;
 
   /** Copy a single file out of the sandbox to the host filesystem. */
   copyToHost(guestPath: string, hostPath: string): Promise<void>;

@@ -182,3 +182,13 @@ describe('isUnsafeZipEntryName', () => {
     expect(isUnsafeZipEntryName(name)).toBe(unsafe);
   });
 });
+
+it.each([{ bytes: 2, entries: 10 }, { bytes: 100, entries: 1 }])('bounds ZIP expansion with %j', async limits => {
+  const zipPath = join(workDir, 'limited.zip');
+  const zip = new yazl.ZipFile();
+  zip.addBuffer(Buffer.from('data'), 'file.txt');
+  zip.addEmptyDirectory('folder');
+  zip.end();
+  await pipeline(zip.outputStream, createWriteStream(zipPath));
+  await expect(zipToTarGz(zipPath, join(workDir, 'result.tar.gz'), limits)).rejects.toThrow('expanded snapshot limits');
+});
