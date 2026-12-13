@@ -38,7 +38,7 @@ export class ControllerRuntime implements RuntimeProvider {
   private readonly peers = new Map<string, Peer>();
   private readonly reservations = new Map<
     string,
-    { need: Capacity; deadline: number }
+    { need: Capacity; deadline: number; cacheKey?: string }
   >();
   private readonly logger = new Logger('Controller');
   onEnrolled?: (id: string) => void;
@@ -119,6 +119,12 @@ export class ControllerRuntime implements RuntimeProvider {
         status.platform !== this.c.platform ||
         !/^[a-f0-9]{32}$/.test(status.volume) ||
         !status.incarnation ||
+        (status.cacheKeys !== undefined &&
+          (!Array.isArray(status.cacheKeys) ||
+            status.cacheKeys.length > 256 ||
+            !status.cacheKeys.every(
+              (k) => typeof k === 'string' && /^[a-f0-9]{64}$/.test(k),
+            ))) ||
         (p.status &&
           (p.status.volume !== status.volume ||
             p.status.incarnation !== status.incarnation)) ||
@@ -175,8 +181,8 @@ export class ControllerRuntime implements RuntimeProvider {
       }),
     );
   }
-  private pick(need: Capacity, pin?: Pin): Pin {
-    const w = rank(this.c, this.links(), need, pin);
+  private pick(need: Capacity, pin?: Pin, key?: string): Pin {
+    const w = rank(this.c, this.links(), need, pin, key);
     if (!w)
       throw new Unavailable(
         pin
@@ -185,17 +191,22 @@ export class ControllerRuntime implements RuntimeProvider {
       );
     return { workerId: w.id, volume: w.volume };
   }
-  plan(id: string, cpus: number, memoryMib: number, pin?: Pin) {
+  plan(id: string, cpus: number, memoryMib: number, pin?: Pin, key?: string) {
     const need = {
       slots: 1,
       diskMib: this.c.diskMibPerSandbox,
       cpus,
       memoryMib,
     };
-    const w = this.pick(need, pin);
+    const w = this.pick(need, pin, key);
+    const cacheKey = !pin && this.peer(w).status?.cacheKeys ? key : undefined;
     const name = workerName(w, id);
-    this.reservations.set(name, { need, deadline: Date.now() + 30000 });
-    return { ...w, name };
+    this.reservations.set(name, {
+      need,
+      deadline: Date.now() + 30000,
+      cacheKey,
+    });
+    return { ...w, name, cacheKey };
   }
   cancel(name: string) {
     this.reservations.delete(name);
@@ -211,21 +222,28 @@ export class ControllerRuntime implements RuntimeProvider {
     try {
       const peer = this.peer(pin);
       r.deadline = Date.now() + 300000;
-      await peer.link.rpc('create', {
-        name: cfg.name,
-        image: cfg.image,
-        cpus: cfg.cpus,
-        memoryMib: cfg.memoryMib,
-        diskMib: r.need.diskMib,
-        workdir: cfg.workdir,
-        env: cfg.env,
-        networkPolicy: cfg.networkPolicy,
-        exposedHttpPort: cfg.exposedHttpPort ?? this.previewPort,
-        browserEnabled: cfg.browserEnabled,
-      });
+      const response = await peer.link.rpc<{ mode?: 'hit' | 'stage' } | null>(
+        'create',
+        {
+          ...(r.cacheKey && { cacheKey: r.cacheKey }),
+          name: cfg.name,
+          image: cfg.image,
+          cpus: cfg.cpus,
+          memoryMib: cfg.memoryMib,
+          diskMib: r.need.diskMib,
+          workdir: cfg.workdir,
+          env: cfg.env,
+          networkPolicy: cfg.networkPolicy,
+          exposedHttpPort: cfg.exposedHttpPort ?? this.previewPort,
+          browserEnabled: cfg.browserEnabled,
+        },
+      );
       if (this.peer(pin) !== peer) throw new Unavailable();
       await this.poll(pin.workerId, peer);
-      return new RemoteBox(peer.link, cfg.name);
+      if (response?.mode && !r.cacheKey) throw new Unavailable();
+      return new RemoteBox(peer.link, cfg.name, response?.mode, () =>
+        this.poll(pin.workerId, peer),
+      );
     } finally {
       this.cancel(cfg.name);
     }

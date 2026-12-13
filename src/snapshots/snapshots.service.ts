@@ -26,6 +26,7 @@ import {
 import { homedir } from 'os';
 import * as zlib from 'zlib';
 import { pipeline } from 'stream/promises';
+import { restoreKey } from '../cluster/restore-cache';
 import { SnapshotRepository } from '../repositories/snapshot.repository';
 import { SandboxRepository } from '../repositories/sandbox.repository';
 import { SandboxRegistry } from '../sandboxes/sandbox-registry';
@@ -944,11 +945,13 @@ export class SnapshotsService implements OnModuleInit {
       }
     }
 
+    const restoreStarted = performance.now();
     const allocation = this.runtime.plan?.(
       sandboxId,
       dto.cpus ?? snapshot.cpus,
       restoreMemoryMib,
       snapshot.remoteArtifact?.pin,
+      restoreKey(snapshot),
     );
     const containerName = allocation?.name ?? `sandbox-${sandboxId}`;
     const sandboxDoc = await this.sandboxRepo
@@ -1004,6 +1007,13 @@ export class SnapshotsService implements OnModuleInit {
     // per restore rather than cached: the image may have been evicted to keep
     // the cache under its cap, or pruned out of band.
     let artifact: Promise<ArtifactLease> | undefined;
+    const timing:Record<string,number|string> = {};
+    const acquire = async () => {
+      const start = performance.now();
+      const lease = await this.acquireArtifact(snapshot);
+      timing.acquireMs = Math.round(performance.now()-start);
+      return lease;
+    };
     let allocatingRuntime = false;
     let sandbox: RuntimeSandbox;
     try {
@@ -1041,10 +1051,13 @@ export class SnapshotsService implements OnModuleInit {
         }
         // Overlap cold downloads with container creation. Observe rejection
         // immediately, then await it before unpacking or publishing the route.
-        artifact = this.acquireArtifact(snapshot);
-        void artifact.catch(() => undefined);
+        if (!allocation?.cacheKey) {
+          artifact = acquire();
+          void artifact.catch(() => undefined);
+        }
       }
       allocatingRuntime = true;
+      const beforeCreate = performance.now();
       sandbox = await this.runtime.create({
         name: containerName,
         image: fromImage ? snapshot.imageRef! : snapshot.image,
@@ -1063,20 +1076,36 @@ export class SnapshotsService implements OnModuleInit {
         // everything the snapshot already held.
         ...(fromImage ? { baselineImage: snapshot.image } : {}),
       });
-      await this.registry.register(sandboxId, containerName, ttlSeconds);
-
-      if (artifact) {
-        await this.extractArtifact(sandbox, snapshot, sandboxId, (await artifact).path);
-      } else {
+      timing.createMs = Math.round(performance.now()-beforeCreate);
+      const hit = sandbox.restoreMode === 'hit';
+      timing.cache = hit ? 'hit' : 'bypass';
+      if (!fromImage && !hit) {
+        artifact ??= acquire();
+        const {path} = await artifact;
+        const beforeReplay = performance.now();
+        await this.extractArtifact(sandbox, snapshot, sandboxId, path);
+        timing.replayMs = Math.round(performance.now()-beforeReplay);
+        if (sandbox.extractionMs !== undefined) timing.extractMs = sandbox.extractionMs;
+        if (sandbox.restoreMode === 'stage') {
+          const result = await sandbox.finishRestore!();
+          timing.commitMs = result.commitMs;
+          timing.launchMs = result.createMs;
+          timing.cache = result.built ? 'built' : 'fallback';
+          if(!result.built) await this.extractArtifact(sandbox,snapshot,sandboxId,path);
+        }
+      } else if (fromImage) {
         await this.imageService.markUsed(snapshot);
       }
+      await this.registry.register(sandboxId, containerName, ttlSeconds);
+      timing.totalMs = Math.round(performance.now()-restoreStarted);
 
       await this.sandboxRepo.updateById(
         (sandboxDoc as any)._id.toString(),
         {
           $set: {
             status: SandboxStatus.RUNNING,
-            'metadata.restoredFromImage': fromImage,
+            'metadata.restoredFromImage': fromImage || hit || timing.cache === 'built',
+            ...(allocation && {'metadata.restoreTiming':timing}),
           },
         },
         scope,
@@ -1084,7 +1113,7 @@ export class SnapshotsService implements OnModuleInit {
 
       this.logger.log(
         `Sandbox ${sandboxId} restored from ${restoreScope} snapshot ${snapshotId}` +
-          (fromImage ? ' (image)' : ' (tarball)'),
+          (fromImage || hit || timing.cache === 'built' ? ' (image)' : ' (tarball)'),
       );
     } catch (err) {
       if (allocatingRuntime) {

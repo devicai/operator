@@ -50,7 +50,7 @@ snapshots:
     secretAccessKey: ${OPERATOR_S3_SECRET_ACCESS_KEY}
 ```
 
-Keep port 9443 on the private network. The public API and [signed ingress](security-and-storage.md) run only on the controller. Do not mount the Docker socket there. Give the controller temporary space for concurrent captures, downloads and ZIP transfers. Mount the Docker socket and one persistent, exclusive directory at `/data` on each worker. Docker defaults to `sysbox-runc` unless configured otherwise. Disable hot pooling, image cache, live commits and direct port publishing in both roles. Configure any outbound traffic policy separately on each worker.
+Keep port 9443 on the private network. The public API and [signed ingress](security-and-storage.md) run only on the controller. Do not mount the Docker socket there. Give the controller temporary space for concurrent captures, downloads and ZIP transfers. Mount the Docker socket and one persistent, exclusive directory at `/data` on each worker. Docker defaults to `sysbox-runc` unless configured otherwise. Disable hot pooling, the standalone snapshots.imageCache, live commits and direct port publishing in both roles. Configure any outbound traffic policy separately on each worker.
 
 ```yaml
 # Worker A. Change id and certificate files on B.
@@ -78,9 +78,29 @@ runtime:
 
 Workers make outbound TLS 1.3 connections and serve typed, multiplexed HTTP/2 operations on that connection. A worker runs no Nest API, database clients or startup sweeps. It checks the worker and volume encoded in each allocation against local Docker labels. HTTP and WebSocket previews use the sandbox's assigned port through the same connection. Keep the controller and worker builds and container images consistent. Pin base images to identical digests on all compatible hosts.
 
+## Optional worker restore cache
+
+A worker can keep derived Docker images for portable S3 snapshots. Enable it on each participating worker. Omitting this section retains archive-only restores. The controller detects support in the worker heartbeat.
+
+```yaml
+cluster:
+  # Add alongside the existing worker identity and capacity settings.
+  restoreCache:
+    maxMib: 4096
+    maxEntries: 16
+```
+
+The scheduler first checks the pool, platform, worker, disk, drain state and reservations. An eligible worker reporting this generation wins over a cold worker. Projected utilization and worker ID break ties. Local pins, browser snapshots and linked ownership retain their usual rules. The controller never sends S3 credentials to a worker.
+
+The first restore on each worker extracts a verified archive into a temporary allocation without network access or caller environment variables, commits that filesystem and recreates the requested sandbox with its own environment and network policy. A hit skips the S3 read and extraction. Every restore still runs the configured startup command. A snapshot of a warm sandbox uses the original baseline. The key includes the snapshot, generation, archive SHA-256, workdir, scope, codec, base reference and deletion list. The worker also validates the immutable base ID and its volume identity. Browser sandboxes and bases declaring Docker volumes bypass the cache.
+
+Treat each Docker daemon as trusted storage for the cached files. The cache keeps one image instead of retaining a second compressed archive. On admission it tries to evict the least recently used images first. Docker can prevent removal of in-use images. Leave additional free space for staging, active layers and concurrent restores. Lowering a limit or disabling caching does not securely erase old data. On retirement remove only the images labeled `operator.restore.owner=<worker>.<volume>` after their sandboxes have been removed.
+
+Inspect `sandbox.metadata.restoreTiming` on new distributed restores. The cache state is `built`, `hit`, `fallback` or `bypass`. Timing fields in milliseconds include create, archive acquisition, replay (including transfer), extraction within replay, image commit and final launch, where applicable. Total runs through registration and excludes service startup and preview publication. Some operations overlap. A worker restart rebuilds the index from local Docker labels. Stale hints, missing layers and failures to commit fall back to the verified archive.
+
 ## API and placement
 
-Use the usual authenticated endpoints. `GET /api/v1/health/workers` lists connected workers, reservations, configured capacity, drain state and free space. The selected ID appears in `sandbox.metadata.workerId`. CPU, RAM, slots and a disk reservation must fit. Placement minimizes the highest projected utilization, breaking ties by worker ID. The worker serializes resource admissions and rechecks Docker inventory. Disk reservations guide scheduling. Configure separate storage quotas if hard disk limits are needed.
+Use the usual authenticated endpoints. `GET /api/v1/health/workers` lists connected workers, reservations, configured capacity, drain state and free space. The selected ID appears in `sandbox.metadata.workerId`. CPU, RAM, slots and a disk reservation must fit. Among workers with equal cache preference, placement minimizes the highest projected utilization and breaks ties by worker ID. The worker serializes resource admissions and rechecks Docker inventory. Disk reservations guide scheduling. Configure separate storage quotas if hard disk limits are needed.
 
 The optional `storage` field on `POST /api/v1/snapshots` accepts `s3` or `local`. With S3 enabled, captures default to S3. Without it, captures default to the source worker. For example, send `{"sandboxId":"…","storage":"local","scope":"full"}` to keep a snapshot on its current worker even with S3 enabled. ZIP imports use the configured default. A local ZIP import chooses an eligible worker.
 
@@ -91,7 +111,7 @@ The controller owns metadata, the S3 client and the single-writer claim for link
 - Workers reconnect automatically. The controller polls every two seconds and retires a stale connection within ten seconds. A running worker that loses the controller for 15 seconds attempts to pause its own containers. An authorized operation can resume them on reconnection. A dead worker process cannot fence a live Docker daemon. An offline linked writer keeps its claim until recovery. Do not promote another writer on heartbeat loss.
 - Each worker gets one session. Set `draining: true` and restart the worker to stop new placements there. No automatic migration runs. Stop or checkpoint applications before maintenance.
 - The controller acquires a unique record in `operator_controller` before starting recovery. SIGTERM or SIGINT closes the app and releases that generation. An abrupt exit leaves a claim. First isolate and confirm the previous writer has stopped, reconcile pending writes and take a backup. Only then may an administrator clear that specific stale generation and start a replacement. There is no automatic controller failover.
-- One controller mediates all archive data. Transfers stream through private temporary files. File reads through the text API are limited to 100 MiB, and JSON command results to 16 MiB. Use streaming downloads or the terminal for larger output. This release has no worker image cache or automatic garbage collection for uploads interrupted between artifact publication and a MongoDB commit.
+- One controller mediates all archive data. Transfers stream through private temporary files. File reads through the text API are limited to 100 MiB, and JSON command results to 16 MiB. Use streaming downloads or the terminal for larger output. Uploads interrupted between artifact publication and a MongoDB commit still require manual collection.
 - Run the reproducible integration suite on a disposable Docker host with `APP_IMAGE=operator:test bash test/integration/cluster/run.sh` after building that tag and making `node:24` available. It uses two real worker processes with separate volumes on the same daemon, a private CA, MongoDB, Redis and an isolated SeaweedFS S3 endpoint. It covers placement, disconnected and replaced disks, a paused controller, signed previews, terminal, save/restore across workers, and cleanup. It does not simulate two physical server failures.
 
 ## Running components

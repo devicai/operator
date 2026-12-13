@@ -18,7 +18,19 @@ export class RemoteBox implements RuntimeSandbox {
   constructor(
     private readonly link: Link,
     readonly name: string,
+    readonly restoreMode?: 'hit' | 'stage',
+    private readonly refresh?: () => Promise<void>,
   ) {}
+  extractionMs?: number;
+  async finishRestore() {
+    const result = await this.link.rpc<{
+      built: boolean;
+      commitMs: number;
+      createMs: number;
+    }>('finish-restore', { name: this.name });
+    await this.refresh?.();
+    return result;
+  }
   exec(command: string) {
     return this.link.rpc<ExecResult>('exec', { name: this.name, command });
   }
@@ -75,14 +87,15 @@ export class RemoteBox implements RuntimeSandbox {
   async extractArchive(command: string, src: string, transform?: Transform) {
     const file = createReadStream(src);
     const done = transform ? pipeline(file, transform) : Promise.resolve();
-    await Promise.all([
+    const [, result] = await Promise.all([
       done,
-      this.link.upload(
+      this.link.upload<{ extractionMs: number } | null>(
         'extract',
         { name: this.name, command },
         transform ?? file,
       ),
     ]);
+    this.extractionMs = result?.extractionMs;
   }
   browser(request: Parameters<NonNullable<RuntimeSandbox['browser']>>[0]) {
     return this.link.rpc<Record<string, any>>('browser', {

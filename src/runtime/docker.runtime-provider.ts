@@ -248,9 +248,20 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     return this.defaultNetwork;
   }
 
-  async create(cfg: RuntimeSandboxConfig): Promise<RuntimeSandbox> {
+  async create(cfg: RuntimeSandboxConfig, cachedId?: string): Promise<RuntimeSandbox> {
     await this.ensureDaemonInfo();
     await this.ensureImage(cfg.image, cfg.baselineImage);
+    if (cachedId) {
+      // Worker-only path. Never pull a supplied cache reference or take one
+      // from the wire. Resolve and launch by immutable local image ID.
+      const derived = await this.docker.getImage(cachedId).inspect();
+      const base = await this.docker.getImage(cfg.image).inspect();
+      const labels = derived.Config?.Labels;
+      if (!cfg.allocation || !labels || derived.Id !== cachedId ||
+          labels['operator.restore.owner'] !== cfg.allocation.owner ||
+          labels['operator.restore.base'] !== base.Id || cfg.browserEnabled)
+        throw Error('Invalid worker restore image');
+    }
     if (!cfg.allocation) await this.removeIfExists(cfg.name);
 
     const env = Object.entries(cfg.env).map(([k, v]) => `${k}=${v}`);
@@ -315,7 +326,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     try {
       const container = await this.docker.createContainer({
         name: cfg.name,
-        Image: cfg.image,
+        Image: cachedId ?? cfg.image,
         Env: env,
         WorkingDir: cfg.workdir,
         User: runAsUser || undefined,
@@ -968,7 +979,9 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       );
     }
     try {
-      await this.docker.getImage(image).inspect();
+      const local = await this.docker.getImage(image).inspect();
+      if (local?.Config?.Labels?.['operator.restore.owner'])
+        throw new Error('Worker restore images are private');
       await this.assertImageSize(image);
       return;
     } catch (err: any) {

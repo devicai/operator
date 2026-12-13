@@ -23,6 +23,7 @@ import { WorkerConfig, tlsOptions } from './config';
 import { WorkerStatus, add, empty, fits, placement } from './placement';
 import { collect, reply } from './wire';
 import { Volume } from './volume';
+import { RestoreCache } from './restore-cache';
 
 const createSchema = z
   .object({
@@ -36,6 +37,10 @@ const createSchema = z
     networkPolicy: z.enum(['allow-all', 'deny-all']).optional(),
     exposedHttpPort: z.number().int().min(1).max(65535).optional(),
     browserEnabled: z.boolean().optional(),
+    cacheKey: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
   })
   .strict();
 const log = new Logger('Worker');
@@ -45,6 +50,11 @@ class Worker {
   readonly volume: Volume;
   readonly runtime: DockerRuntimeProvider;
   readonly docker: Docker;
+  readonly cache?: RestoreCache;
+  private readonly staging = new Map<
+    string,
+    { cfg: z.infer<typeof createSchema>; base: string; container: string }
+  >();
   // Serialize mutations which consume capacity. Heartbeats and file I/O remain concurrent.
   private pending: Promise<void> = Promise.resolve();
   private serialize<T>(task: () => Promise<T>) {
@@ -68,6 +78,13 @@ class Worker {
       ingress: { enabled: true } as ModuleConfig['ingress'],
     });
     this.docker = new Docker({ socketPath: config.runtime.docker!.socketPath });
+    if (c.restoreCache)
+      this.cache = new RestoreCache(
+        this.docker,
+        this.runtime,
+        this.owner,
+        c.restoreCache,
+      );
   }
   private get owner() {
     return this.c.id + '.' + this.volume.pin.volume;
@@ -102,6 +119,7 @@ class Worker {
       freeDiskMib: quantity(fs.bavail * fs.bsize),
       draining: this.c.draining,
       incarnation: this.incarnation,
+      ...(this.cache && { cacheKeys: this.cache.keys() }),
     };
   }
   private checkName(name: string) {
@@ -125,6 +143,101 @@ class Worker {
       throw Error('Wrong owner');
     return meta;
   }
+  private launch(cfg: z.infer<typeof createSchema>, id?: string) {
+    return this.runtime.create(
+      {
+        ...cfg,
+        allocation: { owner: this.owner, diskMib: cfg.diskMib },
+        ...(id && { baselineImage: cfg.image }),
+      },
+      id,
+    );
+  }
+
+  private async cachedCreate(cfg: z.infer<typeof createSchema>, id: string) {
+    try {
+      await this.launch(cfg, id);
+      return true;
+    } catch {
+      // A prune or base retag between lookup and create is a cold miss.
+      await this.runtime.remove(cfg.name);
+      return false;
+    }
+  }
+
+  private async prepare(cfg: z.infer<typeof createSchema>) {
+    if (this.cache && cfg.cacheKey && !cfg.browserEnabled) {
+      const key = cfg.cacheKey;
+      const base = await this.docker
+        .getImage(cfg.image)
+        .inspect()
+        .catch(() => undefined);
+      if (
+        base &&
+        !Object.keys(base.Config?.Volumes ?? {}).length &&
+        !base.Config?.Labels?.['operator.restore.owner']
+      ) {
+        const ready = await this.cache
+          .init()
+          .then(() => true)
+          .catch(() => false);
+        if (ready) {
+          const id = await this.cache.lookup(key, base.Id);
+          if (id && (await this.cachedCreate(cfg, id))) return 'hit';
+          // Only one build per generation. Other cold readers still use the
+          // ordinary verified archive without waiting for a slow commit.
+          if (![...this.staging.values()].some((s) => s.cfg.cacheKey === key)) {
+            await this.launch({ ...cfg, env: {}, networkPolicy: 'deny-all' });
+            const info = await this.inspect(cfg.name);
+            if (!info || info.Image !== base.Id)
+              throw Error('Base changed while staging');
+            this.staging.set(cfg.name, {
+              cfg,
+              base: base.Id,
+              container: info.Id,
+            });
+            return 'stage';
+          }
+        }
+      }
+    }
+    await this.launch(cfg);
+    return undefined;
+  }
+
+  private async finish(name: string, stream: ServerHttp2Stream) {
+    const pending = this.staging.get(name);
+    if (
+      !pending ||
+      !this.cache ||
+      (await this.inspect(name))?.Id !== pending.container
+    )
+      throw Error('Unknown restore stage');
+    this.staging.delete(name);
+    const { cfg, base } = pending;
+    const start = performance.now();
+    const id = await this.cache.seal(name, cfg.cacheKey!, base).catch(() => {
+      log.warn('Worker image unavailable, replaying the verified archive');
+      return undefined;
+    });
+    const commitMs = Math.round(performance.now() - start);
+    await this.runtime.remove(name);
+    if (
+      stream.destroyed ||
+      Date.now() - this.lastContact >= 15000 ||
+      (await this.inspect(name))
+    )
+      throw Error('Restore interrupted');
+    const before = performance.now();
+    const built = !!id && (await this.cachedCreate(cfg, id));
+    if (!built) await this.launch(cfg);
+    reply(stream, {
+      built,
+      commitMs,
+      createMs: Math.round(performance.now() - before),
+    });
+  }
+
   private async allocate(payload: unknown, stream: ServerHttp2Stream) {
     const cfg = createSchema.parse(payload);
     this.checkName(cfg.name);
@@ -144,13 +257,11 @@ class Worker {
     }
     if (stream.destroyed) throw Error('Closed');
     try {
-      await this.runtime.create({
-        ...cfg,
-        allocation: { owner: this.owner, diskMib: cfg.diskMib },
-      });
+      const mode = await this.prepare(cfg);
       if (stream.destroyed) throw Error('Closed');
-      reply(stream);
+      reply(stream, mode ? { mode } : null);
     } catch (e) {
+      this.staging.delete(cfg.name);
       await this.runtime.remove(cfg.name);
       throw e;
     }
@@ -216,14 +327,19 @@ class Worker {
         return this.allocate(args, stream);
       });
     const name = args.name;
-    const info = await this.inspect(name);
+    if (op === 'finish-restore')
+      return this.serialize(() => this.finish(name, stream));
     if (op === 'remove') {
-      if (info) {
-        await this.runtime.remove(name);
-        if (await this.inspect(name)) throw Error('Removal pending');
-      }
-      return reply(stream);
+      return this.serialize(async () => {
+        this.staging.delete(name);
+        if (await this.inspect(name)) {
+          await this.runtime.remove(name);
+          if (await this.inspect(name)) throw Error('Removal pending');
+        }
+        reply(stream);
+      });
     }
+    const info = await this.inspect(name);
     if (!info) {
       if (op === 'get') return reply(stream, null);
       throw Error('Unknown sandbox');
@@ -352,9 +468,15 @@ class Worker {
               stream,
               createWriteStream(file, { flags: 'wx', mode: 0o600 }),
             );
+            const start = performance.now();
             if (op === 'extract') await box.extractArchive!(args.command, file);
             else await box.copyFromHost(file, args.path);
-            reply(stream);
+            reply(
+              stream,
+              op === 'extract'
+                ? { extractionMs: Math.round(performance.now() - start) }
+                : null,
+            );
           }
         } finally {
           await rm(dir, { recursive: true, force: true });
@@ -416,5 +538,10 @@ export function startWorker(config: ModuleConfig, c: WorkerConfig) {
       });
     });
   }
-  dial();
+  if (worker.cache)
+    void worker.cache
+      .init()
+      .catch(() => log.warn('Unable to inventory restore cache'))
+      .finally(dial);
+  else dial();
 }

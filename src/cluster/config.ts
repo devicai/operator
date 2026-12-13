@@ -34,6 +34,13 @@ const cluster = z.discriminatedUnion('role', [
       host: z.string().min(1),
       volume: file,
       draining: z.boolean().default(false),
+      restoreCache: z
+        .object({
+          maxMib: positive,
+          maxEntries: positive.max(256).default(16),
+        })
+        .strict()
+        .optional(),
       capacity: z
         .object({
           cpus: positive,

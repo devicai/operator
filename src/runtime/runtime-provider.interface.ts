@@ -173,6 +173,9 @@ export type RuntimeStatus = 'running' | 'stopped' | 'unknown';
  * Active connection to a sandbox. Exec / fs operations go through this object.
  */
 export interface RuntimeSandbox {
+  restoreMode?: 'hit' | 'stage';
+  finishRestore?(): Promise<{built:boolean; commitMs:number; createMs:number}>;
+  extractionMs?: number;
   readonly name: string;
   browserStream?(
     request: BrowserStreamRequest,

@@ -2,6 +2,7 @@ import type { ControllerConfig, WorkerConfig } from './config';
 
 export type Capacity = WorkerConfig['capacity'];
 export interface WorkerStatus {
+  cacheKeys?: string[];
   incarnation: string;
   id: string;
   pool: string;
@@ -45,9 +46,12 @@ export function rank(
   workers: WorkerStatus[],
   need: Capacity,
   pin?: Pin,
+  key?: string,
 ) {
   const score = (w: WorkerStatus) =>
     Math.max(...dimensions.map((k) => (w.used[k] + need[k]) / w.capacity[k]));
+  const warm = (w: WorkerStatus) =>
+    Number(!!key && !!w.cacheKeys?.includes(key));
   return workers
     .filter(
       (w) =>
@@ -57,7 +61,10 @@ export function rank(
         fits(w, need) &&
         (!pin || (pin.workerId === w.id && pin.volume === w.volume)),
     )
-    .sort((a, b) => score(a) - score(b) || a.id.localeCompare(b.id))[0];
+    .sort(
+      (a, b) =>
+        warm(b) - warm(a) || score(a) - score(b) || a.id.localeCompare(b.id),
+    )[0];
 }
 export function workerName(w: Pin, id: string) {
   return 'opw-' + w.workerId + '.' + w.volume + '.' + id;
