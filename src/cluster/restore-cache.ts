@@ -97,6 +97,20 @@ export class RestoreCache {
     await this.trim();
     this.initialized = true;
   }
+  // Reconcile external pruning even when no user has tried a restore yet.
+  async refresh() {
+    if (!this.entries.size) return;
+    const rows = await this.docker.listImages({
+      filters: JSON.stringify({ label: [ownerLabel + '=' + this.owner] }),
+    });
+    const present = new Set(
+      rows
+        .filter((r) => r.RepoTags?.some((t) => t.startsWith(repo + ':')))
+        .map((r) => r.Id),
+    );
+    for (const id of this.entries.keys())
+      if (!present.has(id)) this.entries.delete(id);
+  }
   async lookup(key: string, base: string) {
     for (const e of [...this.entries.values()].reverse()) {
       if (e.key !== key || e.base !== base) continue;
@@ -108,7 +122,7 @@ export class RestoreCache {
       }
     }
   }
-  private async trim() {
+  private async trim(protect?: ReadonlySet<string>) {
     let total = [...this.entries.values()].reduce((s, e) => s + e.bytes, 0);
     for (const [id, e] of this.entries) {
       if (
@@ -116,6 +130,7 @@ export class RestoreCache {
         total <= this.limits.maxMib * 1048576
       )
         break;
+      if (protect?.has(e.key)) continue;
       try {
         await this.docker.getImage(id).remove({ force: false, noprune: true });
       } catch (err) {
@@ -125,7 +140,15 @@ export class RestoreCache {
       total -= e.bytes;
     }
   }
-  async seal(name: string, key: string, base: string) {
+  async seal(
+    name: string,
+    key: string,
+    base: string,
+    protect?: ReadonlySet<string>,
+    publish: (
+      task: () => Promise<string | undefined>,
+    ) => Promise<string | undefined> = (task) => task(),
+  ) {
     const ref = repo + ':' + randomUUID();
     try {
       await this.runtime.commitImage(name, ref, {
@@ -138,9 +161,11 @@ export class RestoreCache {
       const e = await this.inspect(ref);
       if (!e || e.key !== key || e.base !== base)
         throw Error('Missing restore image');
-      this.entries.set(e.id, e);
-      await this.trim();
-      return this.entries.has(e.id) ? e.id : undefined;
+      return await publish(async () => {
+        this.entries.set(e.id, e);
+        await this.trim(protect);
+        return this.entries.has(e.id) ? e.id : undefined;
+      });
     } catch (error) {
       await this.runtime.removeImage(ref).catch(() => false);
       throw error;

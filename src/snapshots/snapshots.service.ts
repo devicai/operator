@@ -26,6 +26,7 @@ import {
 import { homedir } from 'os';
 import * as zlib from 'zlib';
 import { pipeline } from 'stream/promises';
+import { SnapshotPrewarmer, PrewarmRuntime } from '../cluster/prewarm';
 import { restoreKey } from '../cluster/restore-cache';
 import { SnapshotRepository } from '../repositories/snapshot.repository';
 import { SandboxRepository } from '../repositories/sandbox.repository';
@@ -173,7 +174,10 @@ export class SnapshotsService implements OnModuleInit {
   private readonly logger = new Logger(SnapshotsService.name);
   private readonly remote?: RemoteSnapshots;
 
+  private prewarmer?: SnapshotPrewarmer;
+
   onModuleDestroy() {
+    this.prewarmer?.stop();
     this.remote?.close();
   }
 
@@ -227,6 +231,7 @@ export class SnapshotsService implements OnModuleInit {
   }
 
   private scheduleImage(snapshot: SnapshotDocument, tmp: string) {
+    this.prewarmer?.wake();
     if (snapshot.remoteArtifact?.pin) {
       this.discardCapture(tmp);
       return;
@@ -410,6 +415,32 @@ export class SnapshotsService implements OnModuleInit {
         `Could not reclaim interrupted captures: ${(err as Error).message}`,
       );
     }
+    if (this.config.cluster?.role === 'control-plane' && this.config.snapshots?.prewarm) {
+      const count = this.config.snapshots.minReplicas ?? 1;
+      this.prewarmer = new SnapshotPrewarmer(this.config.cluster, this.runtime as PrewarmRuntime, count, {
+        candidates: () => this.snapshotRepo.prewarmCandidates(count),
+        current: (snapshotId) => this.snapshotRepo.findOne({
+          snapshotId, status: SnapshotStatus.READY, saveState: { $ne: SnapshotSaveState.SAVING },
+        } as any, {}),
+        acquire: (doc) => this.acquireArtifact(doc),
+        replay: (box, doc, path) => this.extractArtifact(box, doc, box.name, path),
+      });
+      this.prewarmer.start();
+    }
+  }
+
+  private checkReplicas(value: number | null | undefined, eligible: boolean) {
+    if (value == null || value === 0) return;
+    const c = this.config.cluster;
+    if (!this.prewarmer || c?.role !== 'control-plane' || !eligible || !Number.isInteger(value) ||
+        value < 0 || value > c.workers.length) {
+      throw new BadRequestException('Replica count requires a portable S3 snapshot and enough configured workers');
+    }
+  }
+
+  async prewarmStatus(id: string, scope: ExtensionScope) {
+    const doc = await this.findById(id, scope);
+    return this.prewarmer?.status(doc) ?? { enabled: false };
   }
 
   /** Delete `*.saving-*` leftovers in the snapshots dir. Returns how many. */
@@ -538,6 +569,7 @@ export class SnapshotsService implements OnModuleInit {
       throw new BadRequestException('S3 is not configured');
     if (dto.storage === 'local' && this.remote && !this.runtime.storePinned)
       throw new BadRequestException('Per-snapshot local placement needs the control plane');
+    this.checkReplicas(dto.minReplicas, dto.storage !== 'local' && !sandboxDoc.browserEnabled && !!this.remote);
     const captureScope: SnapshotScope =
       dto.scope ?? this.config.snapshots?.defaultScope ?? 'full';
     const codec: Codec = captureScope === 'full' ? this.resolveCodec() : 'gzip';
@@ -550,6 +582,7 @@ export class SnapshotsService implements OnModuleInit {
       {
         snapshotId,
         sandboxId: sandboxDoc.sandboxId,
+        ...(dto.minReplicas != null && { minReplicas: dto.minReplicas }),
         name: dto.name || `snapshot-${snapshotId}`,
         description: dto.description || '',
         status: SnapshotStatus.CREATING,
@@ -1294,6 +1327,11 @@ export class SnapshotsService implements OnModuleInit {
     const set: Record<string, any> = {};
     const unset: Record<string, any> = {};
 
+    if (dto.minReplicas !== undefined) {
+      this.checkReplicas(dto.minReplicas, !!restoreKey(doc));
+      if (dto.minReplicas === null) unset.minReplicas = '';
+      else set.minReplicas = dto.minReplicas;
+    }
     if (dto.slug !== undefined) {
       if (dto.slug === null || dto.slug.trim() === '') {
         // Releasing the slug is not "no subdomain": it falls back to the label
@@ -1340,6 +1378,7 @@ export class SnapshotsService implements OnModuleInit {
       throw err;
     }
 
+    if (dto.minReplicas !== undefined) this.prewarmer?.wake();
     const slugChanged =
       dto.slug !== undefined && (set.slug ?? null) !== (doc.slug ?? null);
     if (slugChanged && this.ingressService) {
@@ -1539,6 +1578,7 @@ export class SnapshotsService implements OnModuleInit {
       );
 
       if (remoteArtifact) this.discardCapture(snapshotPath);
+      this.prewarmer?.wake();
       this.logger.log(
         `Snapshot ${snapshotId} imported from ZIP '${file.originalname}' (${files} files, ${sizeBytes} bytes)`,
       );

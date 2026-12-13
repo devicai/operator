@@ -1,9 +1,20 @@
+import { IsInt, Min, Max } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsString, IsOptional, IsIn, IsBoolean } from 'class-validator';
 
 export type SnapshotScope = 'full' | 'workdir';
 
 export class CreateSnapshotDto {
+  @ApiPropertyOptional({
+    minimum: 0, maximum: 256, nullable: true,
+    description: 'Desired workers with this S3 image. Zero opts out. Null uses the controller default.',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(256)
+  minReplicas?: number | null;
+
   @ApiPropertyOptional({
     enum: ['local', 's3'],
     description: 'Cluster placement. Local pins the snapshot to its source worker and disk.',

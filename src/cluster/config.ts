@@ -60,6 +60,29 @@ export type ControllerConfig = Extract<
 >;
 
 export function validateCluster(config: ModuleConfig) {
+  const s = config.snapshots;
+  if (
+    s &&
+    (s.prewarm !== undefined ||
+      s.minReplicas !== undefined ||
+      s.placement !== undefined)
+  ) {
+    const policy = z
+      .object({
+        prewarm: z.boolean().default(false),
+        minReplicas: z.number().int().min(0).max(256).default(1),
+        placement: z.literal('balanced').default('balanced'),
+      })
+      .parse(s);
+    if (policy.prewarm) {
+      if (config.cluster?.role !== 'control-plane' || !s.s3?.enabled)
+        throw Error('Snapshot prewarming requires a control plane and S3');
+      if (policy.minReplicas > config.cluster.workers.length)
+        throw Error('More snapshot replicas than registered workers');
+      Object.assign(s, policy);
+    } else if (s.minReplicas !== undefined || s.placement !== undefined)
+      throw Error('Enable snapshots.prewarm to configure replication');
+  }
   if (config.cluster === undefined) return;
   const c = (config.cluster = cluster.parse(config.cluster));
   if (c.role === 'standalone') return;

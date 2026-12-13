@@ -98,6 +98,35 @@ Treat each Docker daemon as trusted storage for the cached files. The cache keep
 
 Inspect `sandbox.metadata.restoreTiming` on new distributed restores. The cache state is `built`, `hit`, `fallback` or `bypass`. Timing fields in milliseconds include create, archive acquisition, replay (including transfer), extraction within replay, image commit and final launch, where applicable. Total runs through registration and excludes service startup and preview publication. Some operations overlap. A worker restart rebuilds the index from local Docker labels. Stale hints, missing layers and failures to commit fall back to the verified archive.
 
+### Prewarm portable restore images
+
+Enable this on the control plane with S3 enabled and `cluster.restoreCache` configured on participating workers. Keep the same base images (ideally immutable digests) present on each host. Omitting `prewarm` preserves on-demand behavior.
+
+```yaml
+snapshots:
+  # Merge with the existing s3 section on the controller.
+  prewarm: true
+  minReplicas: 2
+  placement: balanced
+```
+
+With prewarming enabled the default is one replica. Use a default of zero to opt in individual snapshots. Set `minReplicas` when creating a snapshot with `POST /api/v1/snapshots` or change it with `PATCH /api/v1/snapshots/{id}`. An integer from 0 to the number of registered workers (at most 256) overrides the default. Zero disables proactive builds for that snapshot. Send null to inherit the default again. Reducing the target leaves existing images available until eviction. On-demand caching is independent.
+
+Authenticated `GET /api/v1/snapshots/{id}/prewarm` uses the caller's snapshot scope. It returns `{"enabled":false}` when disabled. Example with two configured workers:
+
+```json
+{
+  "enabled": true, "version": 3, "minReplicas": 2, "ready": 1,
+  "workers": [{"id":"east","state":"ready"},{"id":"west","state":"preparing"}]
+}
+```
+
+The controller reconciles at startup, on enrollment and disconnect, after a capture, linked save, ZIP import or policy change, and every 15 seconds after a scan. Workers advertise the cached generation in their heartbeat. A newly published archive gets a different key. Old generations cannot satisfy the new target. If a job sees a newer generation before committing it discards its staging allocation. A change during the Docker commit can leave an unused image until eviction. Only the current generation counts.
+
+The target is best effort. A worker can report `ready` while its user slots are full. Normal placement still enforces all reservations and host constraints. Other states are `missing`, `busy`, `offline`, `draining`, `retrying`, `unsupported` (no proactive cache support) or `ineligible` (e.g. pinned or browser snapshot). Keep base digests stable. External pruning can leave stale status until inventory refresh. The worker checks the actual image before every restore. New requests may take the cold path or receive the usual capacity response while images are being prepared.
+
+One controller pass processes one snapshot at a time, prioritizing higher explicit replica counts and recent updates. It chooses up to two eligible workers per batch by projected utilization. A batch shares one verified archive read. Each temporary allocation consumes one slot, one CPU, 256 MiB and the configured sandbox disk reservation. It runs without a network or user environment, never claims a linked writer and never executes the snapshot start command. The worker commits the restored filesystem without launching a final container. No user sandbox is registered. Failed builds back off for a minute per worker and generation. Earlier targets are protected against eviction by lower-priority builds in the same pass. Allow spare capacity and local cache space for staging. The target counts distinct worker identities, which may share a physical host. These disposable images are not backups.
+
 ## API and placement
 
 Use the usual authenticated endpoints. `GET /api/v1/health/workers` lists connected workers, reservations, configured capacity, drain state and free space. The selected ID appears in `sandbox.metadata.workerId`. CPU, RAM, slots and a disk reservation must fit. Among workers with equal cache preference, placement minimizes the highest projected utilization and breaks ties by worker ID. The worker serializes resource admissions and rechecks Docker inventory. Disk reservations guide scheduling. Configure separate storage quotas if hard disk limits are needed.

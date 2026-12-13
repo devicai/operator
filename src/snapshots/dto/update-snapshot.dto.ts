@@ -1,3 +1,4 @@
+import { IsInt, Min, Max } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsBoolean,
@@ -10,6 +11,16 @@ import {
 import { DNS_LABEL_PATTERN } from '../../ingress/subdomain.util';
 
 export class UpdateSnapshotDto {
+  @ApiPropertyOptional({
+    minimum: 0, maximum: 256, nullable: true,
+    description: 'Desired workers with this S3 image. Zero opts out. Null uses the controller default.',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(256)
+  minReplicas?: number | null;
+
   @ApiPropertyOptional({
     description:
       'Subdomain to serve this snapshot under, e.g. "my-app" for ' +

@@ -252,6 +252,9 @@ export interface SandboxAddress {
 }
 
 export interface RuntimeProvider {
+  onPrewarmChange?: () => void;
+  prewarmInventory?: import('../cluster/controller').ControllerRuntime['prewarmInventory'];
+  reservePrewarm?: import('../cluster/controller').ControllerRuntime['reservePrewarm'];
   onEnrolled?: (id: string) => void;
   plan?: import('../cluster/controller').ControllerRuntime['plan'];
   cancel?(name: string): void;

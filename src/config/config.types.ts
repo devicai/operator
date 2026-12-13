@@ -224,6 +224,10 @@ export interface LoggingConfig {
  * regenerable caches.
  */
 export interface SnapshotsConfig {
+  /** Optional control-plane replication of portable Docker restore images. */
+  prewarm?: boolean;
+  minReplicas?: number;
+  placement?: 'balanced';
   s3?: S3Config;
   /** Scope used when a create request omits it. Default: 'full'. */
   defaultScope?: 'full' | 'workdir';

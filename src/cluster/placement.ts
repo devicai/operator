@@ -3,6 +3,8 @@ import type { ControllerConfig, WorkerConfig } from './config';
 export type Capacity = WorkerConfig['capacity'];
 export interface WorkerStatus {
   cacheKeys?: string[];
+  // Older workers can restore on demand but cannot stage an image alone.
+  cacheSlots?: number;
   incarnation: string;
   id: string;
   pool: string;

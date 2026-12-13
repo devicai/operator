@@ -64,6 +64,9 @@ ingress:
   signingSecret: \${INGRESS_SECRET}
   autoRestart: true
 snapshots:
+  prewarm: true
+  minReplicas: 0
+  placement: balanced
   compression: gzip
   s3:
     enabled: true

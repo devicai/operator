@@ -46,6 +46,10 @@ export enum SnapshotSaveStage {
 
 @Schema({ timestamps: true, collection: 'snapshots' })
 export class Snapshot {
+  @ApiProperty({ required: false, description: 'Override the controller default for portable restore images' })
+  @Prop({ type: Number, min: 0, max: 256 })
+  minReplicas?: number;
+
   @Prop({ default: false })
   browserEnabled?: boolean;
 

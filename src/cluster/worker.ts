@@ -37,6 +37,11 @@ const createSchema = z
     networkPolicy: z.enum(['allow-all', 'deny-all']).optional(),
     exposedHttpPort: z.number().int().min(1).max(65535).optional(),
     browserEnabled: z.boolean().optional(),
+    // A list (including an empty one) marks a cache-only allocation.
+    prewarm: z
+      .array(z.string().regex(/^[a-f0-9]{64}$/))
+      .max(256)
+      .optional(),
     cacheKey: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
@@ -53,7 +58,12 @@ class Worker {
   readonly cache?: RestoreCache;
   private readonly staging = new Map<
     string,
-    { cfg: z.infer<typeof createSchema>; base: string; container: string }
+    {
+      cfg: z.infer<typeof createSchema>;
+      base: string;
+      container: string;
+      detach?: () => void;
+    }
   >();
   // Serialize mutations which consume capacity. Heartbeats and file I/O remain concurrent.
   private pending: Promise<void> = Promise.resolve();
@@ -65,6 +75,7 @@ class Worker {
     );
     return queued;
   }
+  private nextCacheRefresh = 0;
   private lastContact = 0;
   private readonly incarnation = randomUUID();
   constructor(
@@ -97,6 +108,12 @@ class Worker {
     });
   }
   async status(): Promise<WorkerStatus> {
+    if (this.cache && Date.now() >= this.nextCacheRefresh) {
+      this.nextCacheRefresh = Date.now() + 30000;
+      void this.serialize(() => this.cache!.refresh()).catch(() =>
+        log.warn('Unable to check local restore images'),
+      );
+    }
     const used = empty();
     const fs = await statfs(this.c.volume);
     for (const box of await this.inventory()) {
@@ -119,7 +136,10 @@ class Worker {
       freeDiskMib: quantity(fs.bavail * fs.bsize),
       draining: this.c.draining,
       incarnation: this.incarnation,
-      ...(this.cache && { cacheKeys: this.cache.keys() }),
+      ...(this.cache && {
+        cacheKeys: this.cache.keys(),
+        cacheSlots: this.c.restoreCache!.maxEntries,
+      }),
     };
   }
   private checkName(name: string) {
@@ -183,6 +203,7 @@ class Worker {
           .catch(() => false);
         if (ready) {
           const id = await this.cache.lookup(key, base.Id);
+          if (id && cfg.prewarm) return 'hit';
           if (id && (await this.cachedCreate(cfg, id))) return 'hit';
           // Only one build per generation. Other cold readers still use the
           // ordinary verified archive without waiting for a slow commit.
@@ -201,6 +222,7 @@ class Worker {
         }
       }
     }
+    if (cfg.prewarm) throw Error('Cannot prewarm this image');
     await this.launch(cfg);
     return undefined;
   }
@@ -213,13 +235,22 @@ class Worker {
       (await this.inspect(name))?.Id !== pending.container
     )
       throw Error('Unknown restore stage');
-    this.staging.delete(name);
     const { cfg, base } = pending;
     const start = performance.now();
-    const id = await this.cache.seal(name, cfg.cacheKey!, base).catch(() => {
-      log.warn('Worker image unavailable, replaying the verified archive');
-      return undefined;
-    });
+    const id = await this.cache
+      .seal(
+        name,
+        cfg.cacheKey!,
+        base,
+        new Set(cfg.prewarm),
+        cfg.prewarm ? (task) => this.serialize(task) : undefined,
+      )
+      .catch(() => {
+        log.warn('Worker restore image unavailable');
+        return undefined;
+      });
+    pending.detach?.();
+    this.staging.delete(name);
     const commitMs = Math.round(performance.now() - start);
     await this.runtime.remove(name);
     if (
@@ -228,6 +259,10 @@ class Worker {
       (await this.inspect(name))
     )
       throw Error('Restore interrupted');
+    if (cfg.prewarm) {
+      reply(stream, { built: !!id, commitMs, createMs: 0 });
+      return;
+    }
     const before = performance.now();
     const built = !!id && (await this.cachedCreate(cfg, id));
     if (!built) await this.launch(cfg);
@@ -258,9 +293,24 @@ class Worker {
     if (stream.destroyed) throw Error('Closed');
     try {
       const mode = await this.prepare(cfg);
+      if (mode === 'stage' && cfg.prewarm) {
+        const session = stream.session;
+        const stage = this.staging.get(cfg.name);
+        if (!session || !stage) throw Error('Disconnected');
+        const cleanup = () =>
+          void this.serialize(async () => {
+            if (this.staging.get(cfg.name) !== stage) return;
+            this.staging.delete(cfg.name);
+            if ((await this.inspect(cfg.name))?.Id === stage.container)
+              await this.runtime.remove(cfg.name);
+          }).catch(() => log.warn('Abandoned restore cleanup pending'));
+        session.once('close', cleanup);
+        stage.detach = () => session.off('close', cleanup);
+      }
       if (stream.destroyed) throw Error('Closed');
       reply(stream, mode ? { mode } : null);
     } catch (e) {
+      this.staging.get(cfg.name)?.detach?.();
       this.staging.delete(cfg.name);
       await this.runtime.remove(cfg.name);
       throw e;
@@ -327,10 +377,15 @@ class Worker {
         return this.allocate(args, stream);
       });
     const name = args.name;
-    if (op === 'finish-restore')
+    if (op === 'finish-restore') {
+      // The stage still accounts for its capacity. A cache-only commit never
+      // relaunches a sandbox, so only publishing its image needs the queue.
+      if (this.staging.get(name)?.cfg.prewarm) return this.finish(name, stream);
       return this.serialize(() => this.finish(name, stream));
+    }
     if (op === 'remove') {
       return this.serialize(async () => {
+        this.staging.get(name)?.detach?.();
         this.staging.delete(name);
         if (await this.inspect(name)) {
           await this.runtime.remove(name);

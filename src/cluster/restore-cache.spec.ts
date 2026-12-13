@@ -143,3 +143,14 @@ it('limits bytes and count, evicts least recently used images and respects in-us
   expect(await cache.seal('b', 'f'.repeat(64), base)).toBeUndefined();
   expect(cache.keys()).toEqual([key]);
 });
+it('protects earlier prewarm targets and reconciles an external image prune', async () => {
+  const { cache, rows } = fixture(4, 1);
+  await cache.seal('first', key, base);
+  expect(
+    await cache.seal('second', 'b'.repeat(64), base, new Set([key])),
+  ).toBeUndefined();
+  expect(cache.keys()).toEqual([key]);
+  rows.clear();
+  await cache.refresh();
+  expect(cache.keys()).toEqual([]);
+});

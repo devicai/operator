@@ -135,6 +135,23 @@ async function preview(box) {
   });
   console.log('PASS signed HTTP and WS forwarded over worker tunnel');
 }
+const replicas = (id) => api('snapshots/' + id + '/prewarm');
+async function prepared(id, version) {
+  for (let attempt = 0; attempt < 110; attempt++) {
+    const result = await replicas(id);
+    assert(result.enabled);
+    assert.equal(result.minReplicas, 1);
+    if (result.ready === 1 && result.version === version) {
+      assert.deepEqual(result.workers, [
+        { id: a, state: 'ready' },
+        { id: b, state: 'unsupported' },
+      ]);
+      return;
+    }
+    await wait(500);
+  }
+  throw Error('Image readiness timeout');
+}
 async function main() {
   if (QA_PHASE === 'bucket') {
     await client.send(new CreateBucketCommand(bucket));
@@ -263,6 +280,18 @@ async function main() {
     assert.equal(remote.metadata.workerId, b);
     assert.equal(await cmd(remote, 'cat /workspace/update'), 'from-b');
     await remove(remote);
+    await api('snapshots/' + state.local, { minReplicas: 1 }, 'PATCH', 400);
+    await api('snapshots/' + state.s3, { minReplicas: 3 }, 'PATCH', 400);
+    await api('snapshots/' + state.s3, { minReplicas: 1 }, 'PATCH');
+    const status = await replicas(state.s3);
+    assert.equal(status.minReplicas, 1);
+    assert.equal(status.ready, 0);
+    assert.deepEqual(status.workers, [
+      { id: a, state: 'offline' },
+      { id: b, state: 'unsupported' },
+    ]);
+    state.version = status.version;
+    fs.writeFileSync(file, JSON.stringify(state));
     console.log('PASS A offline, local refused, portable data available on B');
   } else if (QA_PHASE === 'replacement') {
     await ready([a, b]);
@@ -272,9 +301,14 @@ async function main() {
       'POST',
       503,
     );
-    console.log('PASS replacement volume refused');
+    await prepared(state.s3, state.version);
+    assert.equal((await api('sandboxes')).data.length, 0);
+    console.log(
+      'PASS replacement volume refused, enrolled worker warmed without user sandboxes',
+    );
   } else if (QA_PHASE === 'recover') {
     await ready([a, b]);
+    await prepared(state.s3, state.version);
     const pinned = await restore(state.local, true);
     assert.equal(pinned.metadata.workerId, a);
     assert.equal(
@@ -291,7 +325,8 @@ async function main() {
     const cloud = await restore(state.s3);
     assert.equal(cloud.metadata.workerId, a);
     assert.equal(await cmd(cloud, 'cat /workspace/update'), 'from-b');
-    assert.equal(cloud.metadata.restoreTiming.cache, 'built');
+    assert.equal(cloud.metadata.restoreTiming.cache, 'hit');
+    assert.equal(cloud.metadata.restoreTiming.acquireMs, undefined);
     await cmd(cloud, 'echo dirty >/workspace/update');
     const warm = await restore(state.s3);
     assert.equal(warm.metadata.workerId, a);
@@ -305,6 +340,20 @@ async function main() {
     await remove(warm);
     await remove(cloud);
     console.log('PASS warm affinity, isolated copies and capacity fallback');
+    const writer = await restore(state.s3, true);
+    await cmd(writer, 'echo new-generation >/workspace/update');
+    await api('sandboxes/' + writer.sandboxId + '/stop', { save: true });
+    await remove(writer);
+    await prepared(state.s3, state.version + 1);
+    const next = await restore(state.s3);
+    assert.equal(next.metadata.restoreTiming.cache, 'hit');
+    assert.equal(await cmd(next, 'cat /workspace/update'), 'new-generation');
+    await remove(next);
+    await api('snapshots/' + state.s3, { minReplicas: null }, 'PATCH');
+    assert.equal((await replicas(state.s3)).minReplicas, 0);
+    console.log(
+      'PASS saved generation automatically prepared, scoped replica override reset',
+    );
     for (const id of [state.local, state.s3])
       await api('snapshots/' + id, undefined, 'DELETE');
     assert.equal((await api('snapshots')).data.length, 0);

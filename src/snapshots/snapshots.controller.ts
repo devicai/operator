@@ -92,6 +92,13 @@ export class SnapshotsController {
     );
   }
 
+  @Get(':id/prewarm')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Get worker image readiness for the current snapshot generation' })
+  prewarmStatus(@Param('id') id: string, @Req() req: any) {
+    return this.service.prewarmStatus(id, req.extensionScope ?? {});
+  }
+
   @Get(':id/download')
   @ApiOperation({ summary: 'Download snapshot contents as a ZIP archive' })
   async download(
@@ -145,7 +152,7 @@ export class SnapshotsController {
 
   @Patch(':id')
   @ApiOperation({
-    summary: 'Update a snapshot subdomain, auto-restart and start command',
+    summary: 'Update snapshot routing, startup and minimum replicas',
     description:
       'Sets the subdomain this snapshot is served under, whether visiting ' +
       'that URL restores it when nothing is running, and what to run once it ' +

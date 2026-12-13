@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { ControllerConfig, tlsOptions } from './config';
 import {
   add,
+  fits,
   Capacity,
   dimensions,
   Pin,
@@ -38,9 +39,10 @@ export class ControllerRuntime implements RuntimeProvider {
   private readonly peers = new Map<string, Peer>();
   private readonly reservations = new Map<
     string,
-    { need: Capacity; deadline: number; cacheKey?: string }
+    { need: Capacity; deadline: number; cacheKey?: string; protect?: string[] }
   >();
   private readonly logger = new Logger('Controller');
+  onPrewarmChange?: () => void;
   onEnrolled?: (id: string) => void;
   private server?: Server;
   private timer?: NodeJS.Timeout;
@@ -100,7 +102,10 @@ export class ControllerRuntime implements RuntimeProvider {
     this.peers.set(id, peer);
     session.on('error', () => session.destroy());
     session.once('close', () => {
-      if (this.peers.get(id) === peer) this.peers.delete(id);
+      if (this.peers.get(id) === peer) {
+        this.peers.delete(id);
+        this.onPrewarmChange?.();
+      }
     });
     void this.poll(id, peer);
   }
@@ -119,6 +124,11 @@ export class ControllerRuntime implements RuntimeProvider {
         status.platform !== this.c.platform ||
         !/^[a-f0-9]{32}$/.test(status.volume) ||
         !status.incarnation ||
+        (status.cacheSlots !== undefined &&
+          (!status.cacheKeys ||
+            !Number.isSafeInteger(status.cacheSlots) ||
+            status.cacheSlots < 1 ||
+            status.cacheSlots > 256)) ||
         (status.cacheKeys !== undefined &&
           (!Array.isArray(status.cacheKeys) ||
             status.cacheKeys.length > 256 ||
@@ -141,7 +151,10 @@ export class ControllerRuntime implements RuntimeProvider {
       if (first) this.logger.log('Enrolled ' + id);
       p.last = Date.now();
       p.status = status;
-      if (first) this.onEnrolled?.(id);
+      if (first) {
+        this.onEnrolled?.(id);
+        this.onPrewarmChange?.();
+      }
     } catch {
       p.link.session.destroy();
     } finally {
@@ -180,6 +193,42 @@ export class ControllerRuntime implements RuntimeProvider {
         draining,
       }),
     );
+  }
+  prewarmInventory() {
+    return this.links();
+  }
+  reservePrewarm(
+    id: string,
+    target: WorkerStatus,
+    key: string,
+    protect: string[],
+  ) {
+    const need = {
+      slots: 1,
+      cpus: 1,
+      memoryMib: 256,
+      diskMib: this.c.diskMibPerSandbox,
+    };
+    const worker = this.links().find(
+      (w) =>
+        w.id === target.id &&
+        w.volume === target.volume &&
+        w.incarnation === target.incarnation,
+    );
+    if (
+      !worker?.cacheSlots ||
+      worker.cacheKeys?.includes(key) ||
+      !fits(worker, need)
+    )
+      return;
+    const name = workerName({ workerId: worker.id, volume: worker.volume }, id);
+    this.reservations.set(name, {
+      need,
+      deadline: Date.now() + 30000,
+      cacheKey: key,
+      protect,
+    });
+    return name;
   }
   private pick(need: Capacity, pin?: Pin, key?: string): Pin {
     const w = rank(this.c, this.links(), need, pin, key);
@@ -226,6 +275,7 @@ export class ControllerRuntime implements RuntimeProvider {
         'create',
         {
           ...(r.cacheKey && { cacheKey: r.cacheKey }),
+          ...(r.protect && { prewarm: r.protect }),
           name: cfg.name,
           image: cfg.image,
           cpus: cfg.cpus,
