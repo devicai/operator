@@ -30,6 +30,13 @@ function cleanup {
       [[ -n "$net" ]] && docker network rm "$net" >/dev/null
     done < <(docker network ls -q --filter "name=^devic-opw-$worker[.]")
   done
+  while read -r image;do
+    [[ -n "$image" ]] || continue
+    owner=$(docker image inspect -f '{{index .Config.Labels "operator.restore.owner"}}' "$image")
+    if [[ "$owner" == "$P-a."* || "$owner" == "$P-b."* ]];then
+      docker image rm --no-prune "$image" >/dev/null
+    fi
+  done < <(docker image ls --quiet --filter label=operator.restore.owner)
   docker network rm "$P" >/dev/null 2>&1
   for v in a-data b-data a-replacement-data;do docker volume rm "$P-$v" >/dev/null 2>&1;done
   rm -rf -- "$QA_DIR"

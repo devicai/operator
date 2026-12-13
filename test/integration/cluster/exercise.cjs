@@ -291,7 +291,20 @@ async function main() {
     const cloud = await restore(state.s3);
     assert.equal(cloud.metadata.workerId, a);
     assert.equal(await cmd(cloud, 'cat /workspace/update'), 'from-b');
+    assert.equal(cloud.metadata.restoreTiming.cache, 'built');
+    await cmd(cloud, 'echo dirty >/workspace/update');
+    const warm = await restore(state.s3);
+    assert.equal(warm.metadata.workerId, a);
+    assert.equal(warm.metadata.restoreTiming.cache, 'hit');
+    assert.equal(warm.metadata.restoreTiming.acquireMs, undefined);
+    assert.equal(await cmd(warm, 'cat /workspace/update'), 'from-b');
+    const spill = await restore(state.s3);
+    assert.equal(spill.metadata.workerId, b);
+    assert.equal(spill.metadata.restoreTiming.cache, 'bypass');
+    await remove(spill);
+    await remove(warm);
     await remove(cloud);
+    console.log('PASS warm affinity, isolated copies and capacity fallback');
     for (const id of [state.local, state.s3])
       await api('snapshots/' + id, undefined, 'DELETE');
     assert.equal((await api('snapshots')).data.length, 0);

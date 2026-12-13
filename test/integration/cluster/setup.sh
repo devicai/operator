@@ -81,5 +81,9 @@ cat >>"$role.yml" <<YAML
   id: $P-$role
   capacity: {cpus: 2, memoryMib: 768, diskMib: 2048, slots: 2}
 YAML
+# Mixed fleet: B still uses the original archive-only path.
+if [[ "$role" == a ]]; then
+ echo '  restoreCache: {maxMib: 2048, maxEntries: 4}' >> "$role.yml"
+fi
 fi
 done
