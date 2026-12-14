@@ -219,7 +219,12 @@ export interface RuntimeSandbox {
   writeFile(path: string, content: Buffer): Promise<void>;
 
   /** Optional streaming archive transport. No intermediate guest archive. */
-  captureArchive?(command: string, dest: string, transform?: import('stream').Transform, attempt?: import('../cluster/volume').CaptureAttempt): Promise<void>;
+  captureArchive?(
+    command: string,
+    dest: string | import('stream').Writable,
+    transform?: import('stream').Transform,
+    attempt?: import('../cluster/volume').CaptureAttempt,
+  ): Promise<void>;
   extractArchive?(command: string, src: string, transform?: import('stream').Transform): Promise<void>;
 
   /** Copy a single file out of the sandbox to the host filesystem. */

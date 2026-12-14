@@ -7,12 +7,35 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { link, open, rm, stat } from 'node:fs/promises';
+import { once } from 'node:events';
+import { link, open, rm, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Readable, Transform } from 'node:stream';
+import { Readable, Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { RemoteArtifact } from '../snapshots/remote-snapshots';
 import type { Pin } from './placement';
+
+// Use separate descriptors so that completion of the writer cannot close the
+// reader. Unlink before writing any payload. A hard exit then frees the disk
+// space even when no finally block runs. The caller owns the scratch directory.
+export async function withCaptureFile(
+  path: string,
+  run: (sink: Writable, source: () => Readable) => Promise<void>,
+) {
+  const sink = createWriteStream(path, { flags: 'wx', mode: 0o600 });
+  try {
+    await once(sink, 'open');
+    const reader = await open(path, 'r');
+    try {
+      await unlink(path);
+      await run(sink, () => reader.createReadStream());
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    sink.destroy();
+  }
+}
 
 export async function hashFile(path: string) {
   const hash = createHash('sha256');

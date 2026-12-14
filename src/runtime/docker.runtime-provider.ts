@@ -8,7 +8,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import Docker from 'dockerode';
 import { pipeline } from 'stream/promises';
-import { PassThrough, Readable, Transform } from 'stream';
+import { PassThrough, Readable, Transform, Writable } from 'stream';
 import {
   createReadStream,
   createWriteStream,
@@ -1477,14 +1477,15 @@ class DockerSandbox implements RuntimeSandbox {
     }
   }
 
-  async captureArchive(command: string, dest: string, transform?: Transform) {
+  async captureArchive(command: string, dest: string | Writable, transform?: Transform) {
     const exec = await this.container.exec({
       Cmd: ['/bin/sh', '-c', command], AttachStdout: true, AttachStderr: true, Tty: false,
     });
     const output = await exec.start({ hijack: true, stdin: false });
     const errors: Buffer[] = [];
     const source = dockerStdout(output as Readable, errors);
-    const file = createWriteStream(dest, { mode: 0o600 });
+    const file = typeof dest === 'string'
+      ? createWriteStream(dest, { mode: 0o600 }) : dest;
     try {
       if (transform) await pipeline(source, transform, file);
       else await pipeline(source, file);

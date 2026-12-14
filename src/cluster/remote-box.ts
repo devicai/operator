@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { Readable, Transform } from 'node:stream';
+import { Readable, Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
@@ -80,7 +80,7 @@ export class RemoteBox implements RuntimeSandbox {
   }
   async captureArchive(
     command: string,
-    dest: string,
+    dest: string | Writable,
     transform?: Transform,
     attempt: CaptureAttempt = { id: randomUUID() },
   ) {
@@ -110,7 +110,10 @@ export class RemoteBox implements RuntimeSandbox {
           expected = { size, sha256 };
         },
       );
-      const file = createWriteStream(dest, { flags: 'wx', mode: 0o600 });
+      const file =
+        typeof dest === 'string'
+          ? createWriteStream(dest, { flags: 'wx', mode: 0o600 })
+          : dest;
       let opened = false;
       file.once('open', () => {
         opened = true;
@@ -131,10 +134,12 @@ export class RemoteBox implements RuntimeSandbox {
           throw Error('Capture interrupted');
         attempt.stored = meter ? meter.result() : expected;
       } catch (err) {
-        if (opened) await rm(dest, { force: true }).catch(() => undefined);
+        if (opened && typeof dest === 'string')
+          await rm(dest, { force: true }).catch(() => undefined);
         throw err;
       }
     } catch (err) {
+      if (typeof dest !== 'string') dest.destroy();
       transform?.destroy();
       throw err;
     }
