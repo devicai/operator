@@ -51,6 +51,7 @@ export interface SandboxDto {
   exposedHttpPort?: number;
   subdomain?: string;
   publicUrl?: string;
+  publicUrlRequiresToken?: boolean;
   internalEndpoint?: string;
   metadata: Record<string, any>;
   createdAt: string;
@@ -207,6 +208,7 @@ export interface SnapshotDto {
   slug?: string;
   /** Address the snapshot is served at, derived by the server from its slug. */
   publicUrl?: string;
+  publicUrlRequiresToken?: boolean;
   /** Restore on visit to the public URL. Absent means enabled (opt-out). */
   autoRestart?: boolean;
   /**

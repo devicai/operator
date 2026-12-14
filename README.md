@@ -5,7 +5,7 @@ Operator is Devic's open-source sandbox orchestration layer for ephemeral, secur
 Two pluggable runtime backends are supported:
 
 - **[microsandbox](https://github.com/nichochar/microsandbox)** — libkrun microVMs with their own kernel. Strongest isolation. Requires `/dev/kvm` on the host (bare metal, dedicated server, or VPS with nested virtualization).
-- **Docker** — runs each sandbox as a Docker container. No KVM required. For production use, the host should have [`sysbox-runc`](https://github.com/nestybox/sysbox) installed; the runtime falls back gracefully to plain `runc` if sysbox is unavailable.
+- **Docker** — runs each sandbox as a Docker container. No KVM required. For production use, the host should have [`sysbox-runc`](https://github.com/nestybox/sysbox) installed; select `runc` explicitly only on hosts where its isolation meets your requirements.
 
 The runtime is selected via `runtime.type` in `config.yml` and can be swapped at any time without changing application code, schemas, or API surface.
 
@@ -14,7 +14,7 @@ The runtime is selected via `runtime.type` in `config.yml` and can be swapped at
 - **Sandbox Lifecycle** — Create, stop, destroy lightweight microVMs with configurable TTL
 - **Command Execution** — Run commands inside sandboxes with CWD tracking and environment variables
 - **File Operations** — Read and write files inside running sandboxes, with upload/download support
-- **Snapshots** — Capture sandbox filesystem state as `.tar.gz` archives, restore (linked) or fork (independent)
+- **Snapshots** — Stream gzip or zstd archives, store locally or in S3, restore linked sessions or fork independently
 - **Profiles** — Reusable configuration templates (image, resources, env vars, init scripts, ports)
 - **Interactive Terminal** — WebSocket-based terminal with streaming stdout/stderr
 - **MCP Server** — Built-in HTTP MCP server exposing sandbox tools for AI agents
@@ -90,9 +90,13 @@ All configuration is in `config.yml`. Environment variables are supported via `$
 | `runtime` | Selects the backend (`microsandbox` or `docker`) and its options |
 | `mcp` | MCP server (enabled, path) |
 | `extensions` | Dynamic entity scoping (for multi-tenancy) |
-| `auth` | API key or JWT authentication |
+| `auth` | API key authentication for REST and terminal |
+| `ingress`, `traffic` | [Signed preview URLs and traffic rules](docs/security-and-storage.md) |
+| `snapshots` | [Archive storage, compression and image cache](docs/security-and-storage.md#snapshot-storage) |
 | `webhooks` | Event-driven HTTP callbacks |
 | `resourceLimits` | Module-wide caps for total RAM, snapshot disk usage and per-sandbox disk |
+
+**Upgrade notice.** Ingress remains off by default. When you enable it, configure API key authentication and a separate signing secret, or set `ingress.access: public` explicitly for anonymous sites. Existing deployments with ingress enabled must make this choice before restarting. Read the [security and storage guide](docs/security-and-storage.md) before upgrading.
 
 ### Sandbox defaults
 
@@ -300,6 +304,8 @@ Live values are exposed via `GET /api/v1/usage` (see [Usage](#usage) below). The
 | POST | `/api/v1/sandboxes/:id/files` | Write file |
 | DELETE | `/api/v1/sandboxes/:id` | Destroy sandbox |
 
+Use `POST /api/v1/sandboxes/:id/signed-url` to obtain a temporary link to a running sandbox. The console can open it or copy it on demand.
+
 ### Snapshots
 
 | Method | Endpoint | Description |
@@ -307,6 +313,7 @@ Live values are exposed via `GET /api/v1/usage` (see [Usage](#usage) below). The
 | POST | `/api/v1/snapshots` | Create snapshot from running sandbox |
 | GET | `/api/v1/snapshots` | List snapshots (filter by `sandboxId`) |
 | GET | `/api/v1/snapshots/:id` | Get snapshot |
+| POST | `/api/v1/snapshots/:id/signed-url` | Issue a temporary link that can wake the snapshot |
 | POST | `/api/v1/snapshots/:id/restore` | Restore sandbox from snapshot |
 | PATCH | `/api/v1/snapshots/:id` | Set the public subdomain (`slug`), `autoRestart` and `startCommand` |
 | DELETE | `/api/v1/snapshots/:id` | Delete snapshot |
@@ -322,7 +329,7 @@ The restore endpoint accepts a `linked` flag:
 
 Restoring mints a new `sandboxId` every time, so publishing a sandbox under its
 own id gives a URL that dies with the session — no good for a service someone
-wants to link to. Instead, **a sandbox restored from a snapshot is published
+wants to link to. Instead, **a linked sandbox restored from a snapshot is published
 under the snapshot's subdomain**:
 
 ```
@@ -669,21 +676,7 @@ Tools exposed:
 
 ### WebSocket Terminal
 
-Connect to `ws://host/ws/terminal` for interactive terminal sessions.
-
-> **This endpoint is not authenticated, and must not be exposed to a network
-> you do not trust.** The gateway registers a raw `ws.on('message')` handler
-> inside `handleConnection`, and Nest applies the global `ApiKeyGuard` to
-> *handlers*, so the guard never runs here: `auth.enabled: true` protects the
-> REST API and leaves this open. Attaching needs only a sandbox id, which is
-> public by construction — it is the label of the sandbox's own ingress
-> hostname — so anyone given a preview URL can open a root shell in it.
->
-> The bundled frontend therefore serves the UI but refuses `/ws/` (see
-> `frontend/nginx.conf`); it runs commands over the REST API instead. Reach the
-> terminal from a trusted network, against the API port directly. If you put
-> the API port behind a public proxy, terminate it there until the gateway
-> validates a key on connect.
+Use `wss://host/ws/terminal` through a trusted TLS endpoint. When API authentication is enabled, send the API key as a Bearer or X-API-Key header on the handshake, along with any required extension headers. Access is checked against the scoped running sandbox when attaching. A preview link cannot authorize a terminal. The bundled frontend keeps `/ws/` blocked and runs commands over REST.
 
 ### Health
 
@@ -776,11 +769,15 @@ extensions:
 
 Devic sends these headers automatically. No code changes needed.
 
+## Distributed execution (experimental)
+
+Omitting `cluster` keeps the standalone service. A [single control plane and Docker workers](docs/control-plane.md) can also share the API. Workers initiate mutually authenticated connections. Each snapshot can live on its originating volume or move between eligible workers through S3. Use a fresh database and Redis for the cluster.
+
 ## Roadmap
 
 Planned improvements:
 
-- **External snapshot storage** — Support for pluggable storage backends (S3, GCS, Azure Blob) for snapshot archives. Currently stored on the local filesystem under `~/.devic-sandbox/snapshots/` (legacy `~/.microsandbox/snapshots/` is still read transparently).
+- **Controller failover** — generation fencing across redundant controllers and verified worker image caches.
 - **Snapshot scheduling** — Periodic auto-snapshots for long-running sandboxes.
 - **Resource metrics** — Per-sandbox CPU, memory, disk and network usage from the active runtime backend.
 - **Additional runtime backends** — gVisor (`runsc`) and Daytona self-hosted are candidates once the abstraction stabilises.

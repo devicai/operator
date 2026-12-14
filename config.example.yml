@@ -114,14 +114,9 @@ runtime:
 #   defaultScope: 'full' captures the whole filesystem diff (installed packages,
 #                 /etc configs, /usr/local binaries); 'workdir' captures only the
 #                 workdir. Overridable per-request.
-#   compression:  'auto' (gzip) | 'zstd' (smaller AND faster) | 'gzip'.
-#
-#                 zstd wins on both axes at once, so 'auto' meaning gzip is
-#                 history rather than a judgement. Measured over a 762 MB tar
-#                 with the `zstd` binary and -T0: 1.5 s for 214 MB, against
-#                 ~60 s for gzip -9's 262 MB. Without the binary on PATH the
-#                 module falls back to Node's zstd, which is single-threaded
-#                 but still ahead of gzip.
+#   compression can be 'auto' (gzip), 'gzip' or 'zstd'.
+#   Docker streams gzip inside the sandbox or zstd on the host. Benchmark
+#   both with your workload and reserve host CPU if using zstd.
 #   cleanup:      'conservative' (default) | 'none' | 'aggressive'.
 #
 # Full snapshots work under BOTH runc and sysbox-runc. Under sysbox the change
@@ -133,6 +128,20 @@ snapshots:
   defaultScope: full
   compression: auto
   cleanup: conservative
+
+  # Optional private S3-compatible archive store. Keep commitLive disabled.
+  # Omit credential fields to use the standard AWS credential provider chain.
+  s3:
+    enabled: false
+    bucket: ${OPERATOR_S3_BUCKET:-}
+    endpoint: ${OPERATOR_S3_ENDPOINT:-}
+    region: ${OPERATOR_S3_REGION:-us-east-1}
+    prefix: snapshots
+    forcePathStyle: true
+    accessKeyId: ${OPERATOR_S3_ACCESS_KEY_ID:-}
+    secretAccessKey: ${OPERATOR_S3_SECRET_ACCESS_KEY:-}
+    sessionToken: ${OPERATOR_S3_SESSION_TOKEN:-}
+
   # Keep a per-snapshot container image alongside the tarball, so restoring is
   # just "create a container" instead of replaying the tarball into one.
   # Measured on a 199.8 MB snapshot: 27.9 s -> ~2 s, and the ~2 s no longer
@@ -186,6 +195,8 @@ snapshots:
 # proxy's client_max_body_size (see frontend/nginx.conf).
 uploads:
   maxSnapshotZipMb: 512
+  maxExpandedSnapshotMb: 2048
+  maxSnapshotEntries: 100000
   maxFileMb: 100
 
 # Hard caps applied module-wide (across all tenants).
@@ -277,6 +288,16 @@ hotPool:
     maxClaimAttempts: 3      # pods a single claim may discard before falling
                              # back to a fresh create
 
+# Optional instance-wide rules. An omitted list leaves that direction open.
+# An empty list denies all. Hostnames resolve to addresses, including shared IPs.
+# Build the trusted Docker helper before enabling egress filtering.
+# docker build -t operator-network:local security/network
+# traffic:
+#   ingress: ['192.0.2.0/24', '2001:db8::1', 'office.example.org']
+#   trustedProxies: ['192.0.2.2']
+#   egress: ['api.example.org', '198.51.100.10']
+#   firewallImage: operator-network:local
+
 # Public ingress — expose each running sandbox at <sandboxId>.<wildcardDomain>.
 # An embedded reverse proxy listens on `proxyPort` and routes by Host header
 # to the sandbox's internal HTTP port (`defaultUpstreamPort`, default 80).
@@ -300,6 +321,11 @@ hotPool:
 #      internet without a TLS-terminating reverse proxy in front.
 ingress:
   enabled: false
+  # Signed mode also needs auth.enabled and an independent API key below.
+  # Choose public explicitly only for anonymous sites.
+  access: signed
+  signingSecret: ${OPERATOR_INGRESS_SIGNING_SECRET:-}
+  tokenTtlSeconds: 300
   wildcardDomain: sandbox.devic.ai
   publicScheme: https
   proxyPort: 8080
@@ -316,7 +342,7 @@ ingress:
   # the snapshot and shows a waiting page until the service answers. Individual
   # snapshots opt out with their own `autoRestart: false` (PATCH /snapshots/:id).
   #
-  # Note: this lets an unauthenticated visitor allocate a sandbox. It is bounded
+  # In public mode an anonymous visitor can allocate a sandbox. It is bounded
   # by `resourceLimits` and by the short TTL below, but on a host with guessable
   # subdomains it is worth knowing about.
   autoRestart: true
@@ -346,7 +372,7 @@ auth:
   strategy: api-key
   apiKeys:
     - name: devic-backend
-      key: ${SANDBOX_API_KEY:-dev-key-local}
+      key: ${SANDBOX_API_KEY:-}
 
 extensions:
   properties: []

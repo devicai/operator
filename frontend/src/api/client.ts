@@ -237,3 +237,7 @@ export const hotPoolApi = {
 };
 
 export default api;
+
+export function issueIngressUrl(resource: 'sandboxes' | 'snapshots', id: string) {
+  return api.post<{ url: string; expiresAt: string }>(`/${resource}/${encodeURIComponent(id)}/signed-url`);
+}

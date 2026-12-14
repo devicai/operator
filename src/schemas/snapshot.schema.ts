@@ -46,6 +46,10 @@ export enum SnapshotSaveStage {
 
 @Schema({ timestamps: true, collection: 'snapshots' })
 export class Snapshot {
+  @ApiProperty({ required: false, description: 'Override the controller default for portable restore images' })
+  @Prop({ type: Number, min: 0, max: 256 })
+  minReplicas?: number;
+
   @Prop({ default: false })
   browserEnabled?: boolean;
 
@@ -92,6 +96,9 @@ export class Snapshot {
   @ApiProperty()
   @Prop({ type: Object, default: {} })
   envVars: Record<string, string>;
+
+  @Prop({ enum: ['allow-all', 'deny-all'], default: 'allow-all' })
+  networkPolicy?: 'allow-all' | 'deny-all';
 
   @ApiProperty()
   @Prop({ type: Object, default: {} })
@@ -174,6 +181,9 @@ export class Snapshot {
   @ApiProperty()
   @Prop({ required: true })
   snapshotPath: string;
+
+  @Prop({ type: Object })
+  remoteArtifact?: import('../snapshots/remote-snapshots').RemoteArtifact;
 
   @ApiProperty({
     description:
@@ -286,6 +296,24 @@ export class Snapshot {
   })
   @Prop()
   savingSandboxId?: string;
+
+  @Prop()
+  saveId?: string;
+
+  @Prop()
+  lastCommittedSaveId?: string;
+
+  @Prop({ type: Object })
+  pendingSave?: import('../snapshots/snapshot-journal').PendingSave;
+
+  @Prop({ type: Object })
+  recoveryGeneration?: import('../snapshots/snapshot-journal').RecoveryGeneration;
+
+  @Prop()
+  verifiedRestoreVersion?: number;
+
+  @Prop({ type: [Object], default: undefined })
+  retiredArtifacts?: import('../snapshots/snapshot-journal').RetiredArtifact[];
 
   // ---------------------------------------------------------------------------
   // Generations. A commit-based save seals the sandbox's writable layer instead

@@ -1,5 +1,8 @@
+import { IsInt, Min } from 'class-validator';
+import { ApiProperty } from '@nestjs/swagger';
 import {
   Controller,
+  Header,
   Get,
   Post,
   Patch,
@@ -28,6 +31,13 @@ import { ImportSnapshotDto } from './dto/import-snapshot.dto';
 import { UpdateSnapshotDto } from './dto/update-snapshot.dto';
 import { inspectStartCommand } from './start-command.validation';
 import { uploadLimits } from '../config/upload-limits';
+
+class RollbackSnapshotDto {
+  @ApiProperty({ description: 'Current snapshot version before rollback' })
+  @IsInt()
+  @Min(1)
+  expectedVersion: number;
+}
 
 @ApiTags('Snapshots')
 @Controller('snapshots')
@@ -75,12 +85,27 @@ export class SnapshotsController {
     return this.service.importFromZip(file, dto, req.extensionScope ?? {});
   }
 
+  @Post(':id/signed-url')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Issue a temporary HTTPS link for this snapshot' })
+  async signedUrl(@Param('id') id: string, @Req() req: any) {
+    const doc = await this.service.findById(id, req.extensionScope ?? {});
+    return this.ingress!.signSnapshot(doc);
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get snapshot by ID' })
   async findById(@Param('id') id: string, @Req() req: any) {
     return this.withPublicUrl(
       await this.service.findById(id, req.extensionScope ?? {}),
     );
+  }
+
+  @Get(':id/prewarm')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Get worker image readiness for the current snapshot generation' })
+  prewarmStatus(@Param('id') id: string, @Req() req: any) {
+    return this.service.prewarmStatus(id, req.extensionScope ?? {});
   }
 
   @Get(':id/download')
@@ -136,7 +161,7 @@ export class SnapshotsController {
 
   @Patch(':id')
   @ApiOperation({
-    summary: 'Update a snapshot subdomain, auto-restart and start command',
+    summary: 'Update snapshot routing, startup and minimum replicas',
     description:
       'Sets the subdomain this snapshot is served under, whether visiting ' +
       'that URL restores it when nothing is running, and what to run once it ' +
@@ -170,7 +195,16 @@ export class SnapshotsController {
   private withPublicUrl(doc: any): any {
     const plain = typeof doc?.toObject === 'function' ? doc.toObject() : doc;
     const publicUrl = this.ingress?.publicUrlForSnapshot(plain) ?? null;
-    return publicUrl ? { ...plain, publicUrl } : plain;
+    return publicUrl ? {
+      ...plain, publicUrl, publicUrlRequiresToken: this.ingress?.requiresToken(),
+    } : plain;
+  }
+
+  @Post(':id/rollback')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Restore the retained generation of an idle snapshot as a new version' })
+  rollback(@Param('id') id: string, @Body() dto: RollbackSnapshotDto, @Req() req: any) {
+    return this.service.rollback(id, dto.expectedVersion, req.extensionScope ?? {});
   }
 
   @Delete(':id')

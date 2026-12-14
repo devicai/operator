@@ -119,6 +119,21 @@ describe('persistToSnapshot', () => {
     );
   });
 
+  it('preserves the prior remote generation if the upload fails', async () => {
+    const { service, imageService, snapshotRepo, snapshotDoc } = makeService();
+    snapshotDoc.remoteArtifact = { key: 'previous', size: 2, sha256: 'digest' };
+    const remote = { upload: jest.fn().mockRejectedValue(new Error('offline')), delete: jest.fn() };
+    Object.assign(service, {
+      remote,
+      captureFullToHost: jest.fn().mockResolvedValue({ deletes: [], stats: {} }),
+    });
+    expect(await service.persistToSnapshot(sandboxDoc())).toBe('failed');
+    expect(remote.upload).toHaveBeenCalledTimes(1);
+    expect(remote.delete).not.toHaveBeenCalled();
+    expect(imageService.scheduleBuild).not.toHaveBeenCalled();
+    expect(snapshotRepo.updateById.mock.calls.some(([, u]) => u.$inc?.persistVersion)).toBe(false);
+  });
+
   it('records a failed background save on the snapshot itself', async () => {
     // Nobody is waiting on the call by then: without this the session's work
     // is lost with only a log line to show for it.

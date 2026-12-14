@@ -1,3 +1,4 @@
+import { IngressLink } from '../IngressLink';
 import { useEffect, useState } from 'react';
 import { Alert, Form, Input, Modal, Switch, Typography, message } from 'antd';
 import { useUpdateSnapshot } from '../../hooks/useSnapshots';
@@ -86,11 +87,7 @@ const ServingSettingsModal: React.FC<Props> = ({ snapshot, onClose }) => {
           </Text>
           {snapshot.publicUrl && (
             <div style={{ marginTop: 4 }}>
-              <Text copyable={{ text: snapshot.publicUrl }} style={{ fontSize: 12 }}>
-                <a href={snapshot.publicUrl} target="_blank" rel="noreferrer">
-                  {snapshot.publicUrl}
-                </a>
-              </Text>
+              <IngressLink resource="snapshots" id={snapshot.snapshotId} url={snapshot.publicUrl} signed={snapshot.publicUrlRequiresToken} />
             </div>
           )}
         </div>

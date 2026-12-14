@@ -1,5 +1,5 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsString, IsOptional, IsNumber, IsObject, Min, Max } from 'class-validator';
+import { ApiPropertyOptional } from '@nestjs/swagger';
+import { IsIn, IsBoolean, IsString, IsOptional, IsNumber, IsObject, Min, Max } from 'class-validator';
 
 export class CreateSandboxDto {
   @ApiPropertyOptional({
@@ -68,7 +68,7 @@ export class CreateSandboxDto {
 
   @ApiPropertyOptional({ default: 'allow-all' })
   @IsOptional()
-  @IsString()
+  @IsIn(['allow-all', 'deny-all'])
   networkPolicy?: string;
 
   @ApiPropertyOptional({

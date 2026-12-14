@@ -1,4 +1,6 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { RUNTIME_PROVIDER, RuntimeProvider } from '../runtime/runtime-provider.interface';
+import { Grant, matchesRoute } from './signed-access';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import * as net from 'net';
 import { CONFIG } from '../config/config.loader';
 import { ModuleConfig } from '../config/config.types';
@@ -85,6 +87,7 @@ export class SandboxWakeupService {
     @Inject(CONFIG) private readonly config: ModuleConfig,
     private readonly registry: IngressRegistry,
     private readonly snapshotRepo: SnapshotRepository,
+    @Optional() @Inject(RUNTIME_PROVIDER) private readonly runtime?: RuntimeProvider,
   ) {}
 
   registerRestorer(fn: SnapshotRestorer): void {
@@ -106,7 +109,9 @@ export class SandboxWakeupService {
   }
 
   private get claimSeconds(): number {
-    return this.config.ingress?.autoRestartClaimSeconds ?? DEFAULT_CLAIM_SECONDS;
+    return (
+      this.config.ingress?.autoRestartClaimSeconds ?? DEFAULT_CLAIM_SECONDS
+    );
   }
 
   /**
@@ -116,7 +121,7 @@ export class SandboxWakeupService {
    * snapshot opted out, or when another visitor already claimed the wake-up —
    * all three are normal and the caller renders a page accordingly.
    */
-  async wake(subdomain: string): Promise<WakeOutcome> {
+  async wake(subdomain: string, grant?: Grant): Promise<WakeOutcome> {
     if (!this.isEnabled()) return { kind: 'unknown' };
 
     const snapshot = await this.snapshotRepo
@@ -127,7 +132,8 @@ export class SandboxWakeupService {
         );
         return null;
       });
-    if (!snapshot) return { kind: 'unknown' };
+    if (!snapshot || (grant && grant.subject !== 'snap-' + snapshot.snapshotId))
+      return { kind: 'unknown' };
 
     if (snapshot.autoRestart === false) return { kind: 'disabled', snapshot };
 
@@ -204,7 +210,12 @@ export class SandboxWakeupService {
 
         this.logger.warn(`Waking ${subdomain} failed: ${message}`);
         await this.registry
-          .failWakeup(subdomain, snapshot.snapshotId, message, ERROR_TTL_SECONDS)
+          .failWakeup(
+            subdomain,
+            snapshot.snapshotId,
+            message,
+            ERROR_TTL_SECONDS,
+          )
           .catch(() => undefined);
         return;
       }
@@ -220,13 +231,19 @@ export class SandboxWakeupService {
    * makes the page reload straight into a 502. Since a snapshot restores files
    * and not processes, that gap is the normal case rather than a race.
    */
-  async status(subdomain: string): Promise<WakeStatus> {
+  async status(subdomain: string, grant?: Grant): Promise<WakeStatus> {
     const entry = await this.registry.lookup(subdomain).catch(() => null);
+    if (entry && grant && !matchesRoute(grant, entry)) return { state: 'idle' };
     if (entry) {
-      const answering = await this.isAnswering(
-        entry.upstreamHost,
-        entry.upstreamPort,
-      );
+      const answering = this.runtime?.tunnel
+        ? await this.runtime
+            .tunnel(entry.upstreamHost, entry.upstreamPort, entry.sandboxId)
+            .then((channel) => {
+              channel.close();
+              return true;
+            })
+            .catch(() => false)
+        : await this.isAnswering(entry.upstreamHost, entry.upstreamPort);
       if (answering) return { state: 'ready' };
       // Routed but silent: keep waiting. Someone may still start the service,
       // and the page reloads as soon as they do.
@@ -234,6 +251,8 @@ export class SandboxWakeupService {
 
     const routed = Boolean(entry);
     const wakeup = await this.registry.getWakeup(subdomain).catch(() => null);
+    if (wakeup && grant && grant.subject !== 'snap-' + wakeup.snapshotId)
+      return { state: 'idle' };
     if (!wakeup) {
       // No route answering and no wake-up recorded. When a sandbox IS routed
       // the visitor is simply waiting on a service that has not come up, which

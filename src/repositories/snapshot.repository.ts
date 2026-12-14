@@ -17,6 +17,38 @@ export class SnapshotRepository extends BaseRepository<SnapshotDocument> {
     super(snapshotModel, 'Snapshot', extensions);
   }
 
+  async *journalEntries(kind: 'interrupted' | 'retired', now = new Date()) {
+    const filter = kind === 'interrupted'
+      ? { saveId: { $exists: true }, saveState: 'saving' }
+      : { 'retiredArtifacts.after': { $lte: now } };
+    const cursor = this.model.find(filter as any).cursor({ batchSize: 16 });
+    try {
+      for await (const doc of cursor) yield doc as SnapshotDocument;
+    } finally {
+      await cursor.close();
+    }
+  }
+
+  // Controller maintenance across tenants. Never return the cursor to API callers.
+  async *prewarmCandidates(defaultReplicas: number) {
+    const cursor = this.model.find({
+      status: 'ready',
+      saveState: { $ne: 'saving' },
+      'remoteArtifact.key': { $exists: true },
+      'remoteArtifact.pin': { $exists: false },
+      browserEnabled: { $ne: true },
+      minReplicas: defaultReplicas ? { $ne: 0 } : { $gt: 0 },
+    } as any)
+      .select('snapshotId minReplicas persistVersion remoteArtifact image workdir scope compression metadata.deletes')
+      .sort({ minReplicas: -1, updatedAt: -1, snapshotId: 1 })
+      .cursor({ batchSize: 32 });
+    try {
+      for await (const doc of cursor) yield doc as SnapshotDocument;
+    } finally {
+      await cursor.close();
+    }
+  }
+
   async findBySandboxId(
     sandboxId: string,
     scope: ExtensionScope,
@@ -32,9 +64,8 @@ export class SnapshotRepository extends BaseRepository<SnapshotDocument> {
    * The snapshot served under a public subdomain, or null.
    *
    * Deliberately UNSCOPED: the caller is the ingress proxy resolving a hostname
-   * that arrived from the internet, where there is no tenant to scope by. The
-   * subdomain is the whole authorisation story here — the same as today, where
-   * anyone with the hostname reaches the sandbox behind it.
+   * that arrived from the internet. In signed mode the proxy authenticates the
+   * grant and the wake-up service checks the resolved snapshot identity.
    *
    * Two lookups because a snapshot's label has two possible sources:
    *  1. an explicit `slug`, indexed and unique — the fast, normal path;
