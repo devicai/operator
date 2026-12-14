@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { CaptureAttempt, hashFile } from '../cluster/volume';
+import { PendingSave, SnapshotJournal } from './snapshot-journal';
 import { ArtifactLease, RemoteArtifact, RemoteSnapshots } from './remote-snapshots';
 import {
   Injectable,
@@ -175,8 +178,13 @@ export class SnapshotsService implements OnModuleInit {
   private readonly remote?: RemoteSnapshots;
 
   private prewarmer?: SnapshotPrewarmer;
+  private readonly journal?: SnapshotJournal;
+  private collector?: NodeJS.Timeout;
+  private collecting = false;
+  private readonly pinReaders = new Map<string, number>();
 
   onModuleDestroy() {
+    clearInterval(this.collector);
     this.prewarmer?.stop();
     this.remote?.close();
   }
@@ -190,7 +198,15 @@ export class SnapshotsService implements OnModuleInit {
     if (snapshot.remoteArtifact?.pin) {
       if (!this.runtime.readPinned)
         throw new ServiceUnavailableException('Worker storage is not configured');
-      return this.runtime.readPinned(snapshot.remoteArtifact, SNAPSHOTS_DIR);
+      const key = snapshot.remoteArtifact.key;
+      this.pinReaders.set(key, (this.pinReaders.get(key) ?? 0) + 1);
+      try {
+        return await this.runtime.readPinned(snapshot.remoteArtifact, SNAPSHOTS_DIR);
+      } finally {
+        const readers = this.pinReaders.get(key)! - 1;
+        if (readers) this.pinReaders.set(key, readers);
+        else this.pinReaders.delete(key);
+      }
     }
     if (snapshot.remoteArtifact) {
       try {
@@ -211,6 +227,116 @@ export class SnapshotsService implements OnModuleInit {
     if (!this.runtime.deletePinned)
       throw new ServiceUnavailableException('Worker storage is not configured');
     return this.runtime.deletePinned(meta);
+  }
+
+  private async publishCapture(
+    snapshot: SnapshotDocument, sandbox: SandboxDocument, attempt: CaptureAttempt,
+    file: string, path: string, full?: PendingSave['full'], local = false,
+  ) {
+    if (this.config.cluster?.role === 'control-plane' && !attempt.stored)
+      throw Error('Missing verified capture');
+    const expected = attempt.stored ?? await hashFile(file);
+    const pin = snapshot.remoteArtifact?.pin;
+    const pending = (artifact: RemoteArtifact): PendingSave => ({
+      artifact, id: attempt.id, base: snapshot.persistVersion ?? 0,
+      owner: snapshot.ownerSandboxId ?? null, sandbox: sandbox.sandboxId,
+      creating: snapshot.status === SnapshotStatus.CREATING,
+      path, full, cwd: sandbox.currentCwd,
+    });
+    const check = (artifact: RemoteArtifact) => {
+      if (!expected.size || artifact.size !== expected.size || artifact.sha256 !== expected.sha256)
+        throw Error('Capture changed before storage');
+    };
+    const prepare = async (artifact: RemoteArtifact) => {
+      check(artifact);
+      await this.journal!.prepare(snapshot.snapshotId, pending(artifact));
+    };
+    let artifact: RemoteArtifact;
+    if (this.runtime.storePinned && (!this.remote || local || pin)) {
+      artifact = await this.runtime.storePinned(file, sandbox.name, pin, prepare);
+    } else {
+      if (pin || local) throw Error('Pinned storage unavailable');
+      const remote = this.requireRemote();
+      const key = remote.keyFor(snapshot.snapshotId);
+      await prepare({ key, ...expected });
+      artifact = await remote.upload(snapshot.snapshotId, file, key);
+      check(artifact);
+      await remote.verify(artifact);
+    }
+    return this.journal!.commit(snapshot, pending(artifact));
+  }
+
+  private async verifyGeneration(artifact: RemoteArtifact) {
+    if (!artifact.pin) return this.requireRemote().verify(artifact);
+    if (!this.runtime.readPinned) throw Error('Pinned storage unavailable');
+    const lease = await this.runtime.readPinned(artifact, SNAPSHOTS_DIR);
+    await lease.release();
+  }
+
+  private async reconcileSaves() {
+    // At startup only the controller holding the database lock can reconcile.
+    for await (const doc of this.snapshotRepo.journalEntries('interrupted')) {
+      const pending = doc.pendingSave;
+      if (pending && pending.id === doc.saveId) {
+        try {
+          await this.verifyGeneration(pending.artifact);
+        } catch {
+          await this.journal!.abort(doc.snapshotId, pending.id, 'Interrupted capture could not be verified');
+          continue;
+        }
+        await this.journal!.commit(doc, pending);
+      } else {
+        await this.journal!.abort(doc.snapshotId, doc.saveId!, 'Interrupted before transfer completed');
+      }
+    }
+    // A crash can also land *after* the atomic commit and before the sandbox
+    // base is advanced. Repair only the session bearing the exact same attempt.
+    for (let offset = 0; ; offset += 50) {
+      const { data } = await this.sandboxRepo.find(
+        { savingAttemptId: { $exists: true } } as any, {},
+        { limit: 50, offset, sort: { _id: 1 } },
+      );
+      for (const box of data) {
+        const snapshotId = box.savingSnapshotId;
+        if (!snapshotId || (box.snapshotId !== snapshotId &&
+            box.metadata?.restoredFrom !== snapshotId)) continue;
+        const saved = await this.snapshotRepo.findOne({
+          snapshotId, lastCommittedSaveId: box.savingAttemptId,
+        }, {});
+        if (saved) await this.sandboxRepo.updateOne({
+          sandboxId: box.sandboxId, savingAttemptId: box.savingAttemptId,
+        }, { $set: { 'metadata.baseVersion': saved.persistVersion } }, {});
+      }
+      if (data.length < 50) break;
+    }
+  }
+
+  private async collectArtifacts() {
+    if (this.collecting) return;
+    this.collecting = true;
+    try {
+      await this.journal!.collect(async artifact => {
+        if (this.pinReaders.has(artifact.key) || this.remote?.inUse(artifact.key)) return false;
+        await this.deleteArtifact(artifact);
+        return true;
+      });
+    } catch {
+      this.logger.warn('Snapshot cleanup deferred');
+    } finally { this.collecting = false; }
+  }
+
+  async rollback(id: string, expected: number, scope: ExtensionScope) {
+    const doc = await this.findById(id, scope);
+    if (!this.journal || !doc.recoveryGeneration || doc.persistVersion !== expected ||
+        doc.saveState === SnapshotSaveState.SAVING ||
+        await this.sandboxRepo.findOwningSandbox(doc.snapshotId))
+      throw new ConflictException('Snapshot is busy or recovery generation unavailable');
+    await this.clearTerminalOwner(doc);
+    await this.verifyGeneration(doc.recoveryGeneration.artifact);
+    const restored = await this.journal.rollback(doc, expected, scope);
+    this.prewarmer?.wake();
+    this.imageService.scheduleBuild(restored);
+    return restored;
   }
 
   private async stageCapture(
@@ -277,6 +403,8 @@ export class SnapshotsService implements OnModuleInit {
     if (config.snapshots?.s3?.enabled) {
       this.remote = new RemoteSnapshots(config.snapshots.s3, SNAPSHOTS_DIR);
     }
+    if (this.remote || config.cluster?.role === 'control-plane')
+      this.journal = new SnapshotJournal(snapshotRepo);
     if (!existsSync(SNAPSHOTS_DIR)) {
       mkdirSync(SNAPSHOTS_DIR, { recursive: true });
     }
@@ -326,6 +454,14 @@ export class SnapshotsService implements OnModuleInit {
         onDiskPath,
       );
     }
+    if (this.journal && snapshot.remoteArtifact &&
+        snapshot.verifiedRestoreVersion !== snapshot.persistVersion) {
+      await this.snapshotRepo.updateOne({
+        snapshotId: snapshot.snapshotId, persistVersion: snapshot.persistVersion,
+        'remoteArtifact.key': snapshot.remoteArtifact.key,
+      } as any, { $set: { verifiedRestoreVersion: snapshot.persistVersion } }, {})
+        .catch(() => this.logger.warn('Could not record verified restore'));
+    }
   }
 
   /**
@@ -367,9 +503,14 @@ export class SnapshotsService implements OnModuleInit {
       this.wakeRestore(snapshotId, ttlSeconds),
     );
 
+    if (this.journal) {
+      await this.reconcileSaves();
+      this.collector = setInterval(() => void this.collectArtifacts(), 60000);
+      this.collector.unref();
+    }
     try {
       const stale = await this.snapshotRepo.updateMany(
-        { saveState: SnapshotSaveState.SAVING } as any,
+        { saveState: SnapshotSaveState.SAVING, saveId: null } as any,
         {
           $set: { saveState: SnapshotSaveState.IDLE },
           $unset: {
@@ -381,7 +522,7 @@ export class SnapshotsService implements OnModuleInit {
         },
       );
       const orphanedCreates = await this.snapshotRepo.updateMany(
-        { status: SnapshotStatus.CREATING } as any,
+        { status: SnapshotStatus.CREATING, saveId: null } as any,
         { $set: { status: SnapshotStatus.FAILED } },
       );
       // Like capture cleanup above, this runs at boot of the sole Operator
@@ -400,7 +541,7 @@ export class SnapshotsService implements OnModuleInit {
       );
       await this.sandboxRepo.updateMany(
         { savingSnapshotId: { $exists: true } } as any,
-        { $unset: { savingSnapshotId: '' } },
+        { $unset: { savingSnapshotId: '', savingAttemptId: '' } },
       );
       const files = this.sweepPartialCaptures();
       if (stale || orphanedCreates || files) {
@@ -586,6 +727,10 @@ export class SnapshotsService implements OnModuleInit {
         name: dto.name || `snapshot-${snapshotId}`,
         description: dto.description || '',
         status: SnapshotStatus.CREATING,
+        ...(this.journal && {
+          saveState: SnapshotSaveState.SAVING, saveId: randomUUID(),
+          savingSandboxId: sandboxDoc.sandboxId, savingSince: new Date(),
+        }),
         image: sandboxDoc.image,
         browserEnabled: !!sandboxDoc.browserEnabled,
         workdir: sandboxDoc.workdir,
@@ -652,9 +797,10 @@ export class SnapshotsService implements OnModuleInit {
     const tmpPath = this.tempCapturePath(snapshotPath, snapshotId);
     // Same protection as a persist: while we read this container's filesystem,
     // nothing may stop or remove it.
+    const attempt = this.journal ? { id: doc.saveId! } : undefined;
     let ownsCapture = false;
     try {
-      await this.markSandboxSaving(sandboxDoc, snapshotId);
+      await this.markSandboxSaving(sandboxDoc, snapshotId, attempt?.id);
       ownsCapture = true;
       this.logger.log(
         `Creating ${captureScope} snapshot ${snapshotId} from sandbox ${sandboxDoc.sandboxId}...`,
@@ -669,14 +815,21 @@ export class SnapshotsService implements OnModuleInit {
           sandboxDoc.workdir,
           snapshotId,
           codec,
-          tmpPath,
+          tmpPath, attempt,
         );
         deletes = result.deletes;
         captureMeta = result.stats;
       } else {
-        await this.captureWorkdirToHost(sandbox, sandboxDoc.workdir, snapshotId, tmpPath);
+        await this.captureWorkdirToHost(sandbox, sandboxDoc.workdir, snapshotId, tmpPath, attempt);
       }
 
+      if (attempt) {
+        const saved = await this.publishCapture(doc, sandboxDoc, attempt, tmpPath,
+          snapshotPath, captureScope === 'full' ? { deletes: this.capDeletes(deletes), stats: captureMeta } : undefined,
+          storage === 'local');
+        this.scheduleImage(saved, tmpPath);
+        return saved;
+      }
       const artifact = await this.stageCapture(
         tmpPath,
         snapshotPath,
@@ -716,6 +869,10 @@ export class SnapshotsService implements OnModuleInit {
 
       return updated!;
     } catch (err) {
+      if (attempt) {
+        await this.journal!.abort(snapshotId, attempt.id, (err as Error).message);
+        throw err;
+      }
       await this.snapshotRepo.updateById(
         (doc as any)._id.toString(),
         { $set: { status: SnapshotStatus.FAILED } },
@@ -729,7 +886,8 @@ export class SnapshotsService implements OnModuleInit {
       this.logger.error(`Snapshot ${snapshotId} failed: ${(err as Error).message}`);
       throw err;
     } finally {
-      if (ownsCapture) await this.clearSandboxSaving(sandboxDoc);
+      if (attempt) this.discardCapture(tmpPath);
+      if (ownsCapture) await this.clearSandboxSaving(sandboxDoc, attempt?.id);
     }
   }
 
@@ -1447,7 +1605,10 @@ export class SnapshotsService implements OnModuleInit {
         ),
       );
 
-    if (doc.remoteArtifact) await this.deleteArtifact(doc.remoteArtifact);
+    for (const artifact of [
+      claimed.remoteArtifact, claimed.recoveryGeneration?.artifact,
+      ...(claimed.retiredArtifacts ?? []).map(item => item.artifact),
+    ]) if (artifact) await this.deleteArtifact(artifact);
     const onDiskPath = this.resolveSnapshotPath(doc.snapshotPath);
     try {
       if (existsSync(onDiskPath)) {
@@ -1674,6 +1835,7 @@ export class SnapshotsService implements OnModuleInit {
     // Claim the snapshot before touching anything. Two sessions saving into the
     // same snapshot would interleave their tars over one file; the loser is
     // told so rather than silently corrupting the winner's artifact.
+    const attempt = this.journal ? { id: randomUUID() } : undefined;
     const claimed = await this.snapshotRepo.updateOne(
       {
         snapshotId: snapshotDoc.snapshotId,
@@ -1685,6 +1847,7 @@ export class SnapshotsService implements OnModuleInit {
       {
         $set: {
           saveState: SnapshotSaveState.SAVING,
+          ...(attempt && { saveId: attempt.id }),
           savingSince: new Date(),
           savingSandboxId: sandboxDoc.sandboxId,
           saveStage: SnapshotSaveStage.CLAIMING,
@@ -1706,7 +1869,7 @@ export class SnapshotsService implements OnModuleInit {
     // Mirrored on the sandbox so stop/destroy can refuse to tear down a
     // container whose filesystem is being read right now.
     try {
-      await this.markSandboxSaving(sandboxDoc, snapshotDoc.snapshotId);
+      await this.markSandboxSaving(sandboxDoc, snapshotDoc.snapshotId, attempt?.id);
     } catch {
       await this.releaseSnapshotSave(snapshotDoc, sandboxDoc, false);
       return 'conflict';
@@ -1772,7 +1935,7 @@ export class SnapshotsService implements OnModuleInit {
           sandboxDoc.workdir,
           sandboxDoc.sandboxId,
           codec,
-          tmpPath,
+          tmpPath, attempt,
         );
         deletes = result.deletes;
         captureMeta = result.stats;
@@ -1781,8 +1944,16 @@ export class SnapshotsService implements OnModuleInit {
           sandbox,
           sandboxDoc.workdir,
           sandboxDoc.sandboxId,
-          tmpPath,
+          tmpPath, attempt,
         );
+      }
+
+      if (attempt) {
+        const saved = await this.publishCapture(snapshotDoc, sandboxDoc, attempt, tmpPath,
+          targetPath, persistScope === 'full' ? { deletes: this.capDeletes(deletes), stats: captureMeta } : undefined);
+        await this.advanceBaseVersion(sandboxDoc, saved.persistVersion, snapshotDoc.snapshotId);
+        this.scheduleImage(saved, tmpPath);
+        return 'saved';
       }
 
       const artifact = await this.stageCapture(
@@ -1854,6 +2025,11 @@ export class SnapshotsService implements OnModuleInit {
     } catch (err) {
       const message = (err as Error).message;
       this.logger.error(`Failed to persist snapshot ${snapshotDoc.snapshotId}: ${message}`);
+      if (attempt) {
+        await this.journal!.abort(snapshotDoc.snapshotId, attempt.id, message)
+          .catch(() => this.logger.warn('Save pending reconciliation'));
+        return 'failed';
+      }
       // Nobody is waiting on this call any more — it runs after the response
       // went out — so the failure has to be readable from the snapshot itself,
       // or the session's work is lost without anyone being told.
@@ -2191,6 +2367,7 @@ export class SnapshotsService implements OnModuleInit {
   private async markSandboxSaving(
     sandboxDoc: SandboxDocument,
     snapshotId: string,
+    attemptId?: string,
   ): Promise<void> {
     const claimed = await this.sandboxRepo.updateOne(
       {
@@ -2198,7 +2375,7 @@ export class SnapshotsService implements OnModuleInit {
         status: { $in: [SandboxStatus.RUNNING, SandboxStatus.STOPPING] },
         savingSnapshotId: { $in: [null, ''] },
       } as any,
-      { $set: { savingSnapshotId: snapshotId } },
+      { $set: { savingSnapshotId: snapshotId, ...(attemptId && { savingAttemptId: attemptId }) } },
       {},
     );
     if (!claimed)
@@ -2207,7 +2384,14 @@ export class SnapshotsService implements OnModuleInit {
   }
 
   /** Clear the capture flag on the sandbox. Never throws. */
-  private async clearSandboxSaving(sandboxDoc: SandboxDocument): Promise<void> {
+  private async clearSandboxSaving(sandboxDoc: SandboxDocument, attemptId?: string): Promise<void> {
+    if (attemptId) {
+      await this.sandboxRepo.updateOne(
+        { sandboxId: sandboxDoc.sandboxId, savingAttemptId: attemptId },
+        { $unset: { savingSnapshotId: '', savingAttemptId: '' } }, {},
+      ).catch(() => this.logger.warn('Could not clear sandbox save attempt'));
+      return;
+    }
     try {
       await this.sandboxRepo.updateById(
         (sandboxDoc as any)._id.toString(),
@@ -2232,6 +2416,12 @@ export class SnapshotsService implements OnModuleInit {
     sandboxDoc: SandboxDocument,
     clearSandbox = true,
   ): Promise<void> {
+    if (snapshotDoc.saveId && this.journal) {
+      await this.journal.abort(snapshotDoc.snapshotId, snapshotDoc.saveId, 'Capture did not complete')
+        .catch(() => this.logger.warn('Save pending reconciliation'));
+      if (clearSandbox) await this.clearSandboxSaving(sandboxDoc, snapshotDoc.saveId);
+      return;
+    }
     try {
       const id = (snapshotDoc as any)._id.toString();
       await this.snapshotRepo.updateById(
@@ -2269,10 +2459,11 @@ export class SnapshotsService implements OnModuleInit {
     workdir: string,
     id: string,
     hostPath: string,
+    attempt?: CaptureAttempt,
   ): Promise<void> {
     if (sandbox.captureArchive) {
       return sandbox.captureArchive(
-        `tar czf - --exclude='./.devic-runtime-*' -C ${sh(workdir)} .; rc=$?; [ "$rc" -le 1 ]`, hostPath,
+        `tar czf - --exclude='./.devic-runtime-*' -C ${sh(workdir)} .; rc=$?; [ "$rc" -le 1 ]`, hostPath, undefined, attempt,
       );
     }
     const guestTarPath = `${workdir}/.devic-runtime-snapshot-${id}.tar.gz`;
@@ -2339,6 +2530,7 @@ export class SnapshotsService implements OnModuleInit {
     id: string,
     codec: Codec,
     hostPath: string,
+    attempt?: CaptureAttempt,
   ): Promise<{ deletes: string[]; stats: Record<string, any> }> {
     const cleanup = this.config.snapshots?.cleanup ?? 'conservative';
     const isExcluded = buildExcludeMatcher({
@@ -2388,7 +2580,7 @@ export class SnapshotsService implements OnModuleInit {
       try {
         await sandbox.captureArchive(command, hostPath, codec === 'zstd'
           ? (zlib as any).createZstdCompress({ params: { [(zlib as any).constants.ZSTD_c_compressionLevel]: 3 } })
-          : undefined);
+          : undefined, attempt);
       } finally {
         await sandbox.exec(cleanupCmd).catch(() => undefined);
       }

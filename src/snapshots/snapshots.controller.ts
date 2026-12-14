@@ -1,3 +1,5 @@
+import { IsInt, Min } from 'class-validator';
+import { ApiProperty } from '@nestjs/swagger';
 import {
   Controller,
   Header,
@@ -29,6 +31,13 @@ import { ImportSnapshotDto } from './dto/import-snapshot.dto';
 import { UpdateSnapshotDto } from './dto/update-snapshot.dto';
 import { inspectStartCommand } from './start-command.validation';
 import { uploadLimits } from '../config/upload-limits';
+
+class RollbackSnapshotDto {
+  @ApiProperty({ description: 'Current snapshot version before rollback' })
+  @IsInt()
+  @Min(1)
+  expectedVersion: number;
+}
 
 @ApiTags('Snapshots')
 @Controller('snapshots')
@@ -189,6 +198,13 @@ export class SnapshotsController {
     return publicUrl ? {
       ...plain, publicUrl, publicUrlRequiresToken: this.ingress?.requiresToken(),
     } : plain;
+  }
+
+  @Post(':id/rollback')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Restore the retained generation of an idle snapshot as a new version' })
+  rollback(@Param('id') id: string, @Body() dto: RollbackSnapshotDto, @Req() req: any) {
+    return this.service.rollback(id, dto.expectedVersion, req.extensionScope ?? {});
   }
 
   @Delete(':id')

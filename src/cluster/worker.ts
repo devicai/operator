@@ -22,7 +22,7 @@ import { ShellCommandTimeoutError } from '../runtime/runtime-provider.interface'
 import { WorkerConfig, tlsOptions } from './config';
 import { WorkerStatus, add, empty, fits, placement } from './placement';
 import { collect, reply } from './wire';
-import { Volume } from './volume';
+import { Volume, measureBlob } from './volume';
 import { RestoreCache } from './restore-cache';
 
 const createSchema = z
@@ -127,6 +127,7 @@ class Worker {
       });
     }
     return {
+      captureVersion: 2,
       id: this.c.id,
       volume: this.volume.pin.volume,
       platform: process.platform + '/' + process.arch,
@@ -514,9 +515,25 @@ class Worker {
         const file = join(dir, 'content');
         try {
           if (op === 'download' || op === 'capture') {
-            if (op === 'capture') await box.captureArchive!(args.command, file);
-            else await box.copyToHost(args.path, file);
-            stream.respond({ ':status': 200 });
+            if (op === 'capture') {
+              const meter = measureBlob();
+              await box.captureArchive!(args.command, file, meter.stream);
+              const { size, sha256 } = meter.result();
+              if (!size) throw Error('Empty capture');
+              // Old controllers ignore the additional response headers.
+              stream.respond({
+                ':status': 200,
+                'operator-capture-version': '2',
+                'operator-save-id':
+                  z.string().uuid().optional().parse(args.saveId) ??
+                  randomUUID(),
+                'operator-capture-size': String(size),
+                'operator-capture-sha256': sha256,
+              });
+            } else {
+              await box.copyToHost(args.path, file);
+              stream.respond({ ':status': 200 });
+            }
             await pipeline(createReadStream(file), stream);
           } else {
             await pipeline(

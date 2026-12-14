@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { Readable, Transform } from 'node:stream';
+import { Readable, Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { S3Config } from '../config/config.types';
 
@@ -81,16 +81,19 @@ export class RemoteSnapshots {
     this.client.destroy();
   }
 
-  async upload(snapshotId: string, file: string): Promise<RemoteArtifact> {
-    const size = statSync(file).size;
-    if (!size) throw new Error('Cannot upload an empty snapshot');
-    const key = [
+  keyFor(snapshotId: string) {
+    return [
       this.config.prefix?.replace(/\/+$/, ''),
       snapshotId,
       randomUUID(),
     ]
       .filter(Boolean)
       .join('/');
+  }
+
+  async upload(snapshotId: string, file: string, key = this.keyFor(snapshotId)): Promise<RemoteArtifact> {
+    const size = statSync(file).size;
+    if (!size) throw new Error('Cannot upload an empty snapshot');
     const { stream, digest } = digestStream(size);
     const upload = new Upload({
       client: this.client,
@@ -114,6 +117,23 @@ export class RemoteSnapshots {
       await upload.abort().catch(() => undefined);
       throw error;
     }
+  }
+
+  // Strict read-after-write verification must bypass warm files and leases.
+  async verify(artifact: RemoteArtifact) {
+    const response = await this.client.send(new GetObjectCommand({
+      Bucket: this.config.bucket, Key: artifact.key,
+    }));
+    if (!(response.Body instanceof Readable)) throw Error('Missing snapshot body');
+    const { stream, digest } = digestStream(artifact.size);
+    await pipeline(response.Body, stream, new Writable({
+      write(_chunk, _encoding, done) { done(); },
+    }));
+    if (digest() !== artifact.sha256) throw Error('Stored snapshot checksum mismatch');
+  }
+
+  inUse(key: string) {
+    return this.readers.has(key);
   }
 
   async delete(artifact: RemoteArtifact) {

@@ -2,6 +2,9 @@ import { createInterface } from 'node:readline';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { CaptureAttempt, Fingerprint, measureBlob, verifyBlob } from './volume';
 import { Link } from './wire';
 import {
   ExecResult,
@@ -75,14 +78,66 @@ export class RemoteBox implements RuntimeSandbox {
       createWriteStream(dest, { mode: 0o600 }),
     );
   }
-  async captureArchive(command: string, dest: string, transform?: Transform) {
-    const source = await this.link.receive('capture', {
-      name: this.name,
-      command,
-    });
-    const file = createWriteStream(dest, { mode: 0o600 });
-    if (transform) await pipeline(source, transform, file);
-    else await pipeline(source, file);
+  async captureArchive(
+    command: string,
+    dest: string,
+    transform?: Transform,
+    attempt: CaptureAttempt = { id: randomUUID() },
+  ) {
+    let expected!: Fingerprint;
+    try {
+      const source = await this.link.receive(
+        'capture',
+        {
+          name: this.name,
+          command,
+          saveId: attempt.id,
+          captureVersion: 2,
+        },
+        (h) => {
+          const size = Number(h['operator-capture-size']);
+          const sha256 = h['operator-capture-sha256'];
+          if (
+            h['operator-capture-version'] !== '2' ||
+            h['operator-save-id'] !== attempt.id ||
+            !Number.isSafeInteger(size) ||
+            size <= 0 ||
+            h['operator-capture-size'] !== String(size) ||
+            typeof sha256 !== 'string' ||
+            !/^[a-f0-9]{64}$/.test(sha256)
+          )
+            throw Error('Invalid capture manifest');
+          expected = { size, sha256 };
+        },
+      );
+      const file = createWriteStream(dest, { flags: 'wx', mode: 0o600 });
+      let opened = false;
+      file.once('open', () => {
+        opened = true;
+      });
+      // With zstd the worker sends an uncompressed tar. Verify it first.
+      const meter = transform ? measureBlob() : undefined;
+      try {
+        if (transform && meter)
+          await pipeline(
+            source,
+            verifyBlob(expected),
+            transform,
+            meter.stream,
+            file,
+          );
+        else await pipeline(source, verifyBlob(expected), file);
+        if (source.aborted || source.rstCode !== 0)
+          throw Error('Capture interrupted');
+        attempt.stored = meter ? meter.result() : expected;
+      } catch (err) {
+        if (opened) await rm(dest, { force: true }).catch(() => undefined);
+        throw err;
+      }
+    } catch (err) {
+      transform?.destroy();
+      throw err;
+    }
   }
   async extractArchive(command: string, src: string, transform?: Transform) {
     const file = createReadStream(src);

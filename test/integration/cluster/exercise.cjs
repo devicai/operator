@@ -354,6 +354,26 @@ async function main() {
     console.log(
       'PASS saved generation automatically prepared, scoped replica override reset',
     );
+    for (const [id, check] of [
+      [state.s3, 'test "$(cat /workspace/update)" = from-b'],
+      [state.local, 'test ! -e /workspace/new'],
+    ]) {
+      const current = await api('snapshots/' + id);
+      assert(current.recoveryGeneration?.artifact?.key);
+      const path = 'snapshots/' + id + '/rollback';
+      const body = { expectedVersion: current.persistVersion };
+      const recovered = await api(path, body);
+      assert.equal(recovered.persistVersion, current.persistVersion + 1);
+      assert.equal(
+        recovered.remoteArtifact.key,
+        current.recoveryGeneration.artifact.key,
+      );
+      await api(path, body, 'POST', 409);
+      const session = await restore(id);
+      await cmd(session, check);
+      await remove(session);
+    }
+    console.log('PASS rollback replay, pinned and S3, stale rollback rejected');
     for (const id of [state.local, state.s3])
       await api('snapshots/' + id, undefined, 'DELETE');
     assert.equal((await api('snapshots')).data.length, 0);

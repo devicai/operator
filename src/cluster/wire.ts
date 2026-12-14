@@ -1,6 +1,7 @@
 import {
   ClientHttp2Session,
   ClientHttp2Stream,
+  IncomingHttpHeaders,
   ServerHttp2Stream,
 } from 'node:http2';
 import { Readable, Writable } from 'node:stream';
@@ -37,6 +38,7 @@ export class Link {
     body: unknown,
     source?: Readable,
     duplex = false,
+    headers?: (h: IncomingHttpHeaders) => void,
   ) {
     if (this.session.destroyed || this.session.closed) throw new Unavailable();
     const stream = this.session.request(
@@ -66,7 +68,15 @@ export class Link {
               h[':status'] === 429 ? 'Worker capacity exhausted' : undefined,
             ),
           );
-        } else resolve(stream);
+        } else {
+          try {
+            headers?.(h);
+            resolve(stream);
+          } catch (error) {
+            stream.destroy();
+            reject(error);
+          }
+        }
       });
       stream.once('error', () => reject(new Unavailable()));
       stream.once('close', () => reject(new Unavailable()));
@@ -105,7 +115,11 @@ export class Link {
   async tunnel(args: unknown) {
     return this.send('tunnel', args, undefined, true);
   }
-  async receive(op: string, args: unknown) {
-    return this.send(op, args);
+  async receive(
+    op: string,
+    args: unknown,
+    headers?: (h: IncomingHttpHeaders) => void,
+  ) {
+    return this.send(op, args, undefined, false, headers);
   }
 }

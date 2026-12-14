@@ -64,6 +64,23 @@ describe('remote archive lifecycle', () => {
     server.close();
     rmSync(dir, { recursive: true, force: true });
   });
+  it('verifies stored bytes independently of a warm lease', async () => {
+    const meta = await storage.upload('read-back', input);
+    const lease = await storage.acquire(meta);
+    try {
+      await storage.verify(meta);
+      objects.set('/operator-test/' + meta.key, Buffer.alloc(bytes.length));
+      await expect(storage.verify(meta)).rejects.toThrow('checksum');
+      objects.set('/operator-test/' + meta.key, bytes.subarray(1));
+      await expect(storage.verify(meta)).rejects.toThrow('Incomplete');
+      expect(storage.inUse(meta.key)).toBe(true);
+    } finally {
+      await lease.release();
+      await storage.delete(meta);
+    }
+    expect(storage.inUse(meta.key)).toBe(false);
+  });
+
   it('publishes distinct generations and coalesces cold reads until the last release', async () => {
     const previous = await storage.upload('snapshot', input);
     const next = await storage.upload('snapshot', input);

@@ -179,13 +179,18 @@ export class ControllerRuntime implements RuntimeProvider {
       for (const [name, r] of this.reservations)
         if (placement(name).workerId === id && r.deadline > Date.now())
           add(used, r.need);
-      result.push({ ...p.status, used });
+      result.push({
+        ...p.status,
+        used,
+        draining: p.status.draining || p.status.captureVersion !== 2,
+      });
     }
     return result;
   }
   workers() {
     return this.links().map(
-      ({ id, capacity, used, freeDiskMib, draining }) => ({
+      ({ id, capacity, used, freeDiskMib, draining, captureVersion }) => ({
+        captureVersion: captureVersion ?? 1,
         id,
         capacity,
         used,
@@ -342,7 +347,12 @@ export class ControllerRuntime implements RuntimeProvider {
     if (!name.endsWith('.' + id)) throw new Unavailable();
     return this.link(name).tunnel({ name, port });
   }
-  async storePinned(file: string, name?: string, pin?: Pin) {
+  async storePinned(
+    file: string,
+    name?: string,
+    pin?: Pin,
+    prepare?: (artifact: RemoteArtifact) => Promise<void>,
+  ) {
     const target =
       pin ??
       (name
@@ -356,6 +366,7 @@ export class ControllerRuntime implements RuntimeProvider {
     if (name && workerName(target, name.split('.')[2]) !== name)
       throw new Unavailable('Wrong local snapshot owner');
     const data = { ...(await hashFile(file)), key: randomUUID(), pin: target };
+    await prepare?.(data);
     await this.peer(target).link.upload('put', data, createReadStream(file));
     return data;
   }

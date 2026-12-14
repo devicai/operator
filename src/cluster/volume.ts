@@ -23,7 +23,27 @@ export async function hashFile(path: string) {
   }
   return { sha256: hash.digest('hex'), size };
 }
-export function verifyBlob(meta: RemoteArtifact) {
+export type Fingerprint = Pick<RemoteArtifact, 'size' | 'sha256'>;
+export interface CaptureAttempt {
+  id: string;
+  stored?: Fingerprint;
+}
+
+// Measure the stream as it is written, independently of the receiving side.
+export function measureBlob() {
+  const hash = createHash('sha256');
+  let size = 0;
+  const stream = new Transform({
+    transform(chunk, _, next) {
+      size += chunk.length;
+      hash.update(chunk);
+      next(null, chunk);
+    },
+  });
+  return { stream, result: () => ({ size, sha256: hash.digest('hex') }) };
+}
+
+export function verifyBlob(meta: Fingerprint) {
   let size = 0;
   const hash = createHash('sha256');
   return new Transform({
