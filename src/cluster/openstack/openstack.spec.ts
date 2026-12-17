@@ -77,15 +77,21 @@ it('requires explicit limits, HTTPS, S3 and a control plane for managed workers'
   expect(settings.auto).toBe(false);
 });
 
-it('defaults to one hour and preserves explicit worker lifetimes', () => {
-  expect(settings.minimumLifetimeSeconds).toBe(3600);
+it('defaults to 15 minutes with a five-minute idle cooldown', () => {
+  expect(settings.minimumLifetimeSeconds).toBe(900);
   expect(settings.cooldownSeconds).toBe(300);
-  const configured = openstack.parse({
-    ...settings,
-    minimumLifetimeSeconds: 7200,
-  });
-  expect(configured.minimumLifetimeSeconds).toBe(7200);
 });
+
+it.each([3600, 7200])(
+  'preserves a configured lifetime of %i seconds',
+  (seconds) => {
+    const configured = openstack.parse({
+      ...settings,
+      minimumLifetimeSeconds: seconds,
+    });
+    expect(configured.minimumLifetimeSeconds).toBe(seconds);
+  },
+);
 
 it('only signals eligible unpinned capacity misses, never a local snapshot operation', async () => {
   const runtime = new ControllerRuntime(cp, 80);

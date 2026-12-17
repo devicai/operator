@@ -47,7 +47,7 @@ export const openstack = z
     bootSeconds: positive.min(60).max(1800).default(600),
     auto: z.boolean().default(false),
     minWorkers: z.number().int().min(0).max(100).default(0),
-    minimumLifetimeSeconds: positive.default(3600),
+    minimumLifetimeSeconds: positive.default(900),
     cooldownSeconds: positive.min(30).default(300),
   })
   .strict()
