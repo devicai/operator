@@ -75,7 +75,16 @@ it('requires explicit limits, HTTPS, S3 and a control plane for managed workers'
   ])
     expect(openstack.safeParse({ ...settings, ...bad }).success).toBe(false);
   expect(settings.auto).toBe(false);
-  expect(settings.minimumLifetimeSeconds).toBe(7200);
+});
+
+it('defaults to one hour and preserves explicit worker lifetimes', () => {
+  expect(settings.minimumLifetimeSeconds).toBe(3600);
+  expect(settings.cooldownSeconds).toBe(300);
+  const configured = openstack.parse({
+    ...settings,
+    minimumLifetimeSeconds: 7200,
+  });
+  expect(configured.minimumLifetimeSeconds).toBe(7200);
 });
 
 it('only signals eligible unpinned capacity misses, never a local snapshot operation', async () => {
