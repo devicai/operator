@@ -102,6 +102,14 @@ Treat each Docker daemon as trusted storage for the cached files. The cache keep
 
 Inspect `sandbox.metadata.restoreTiming` on new distributed restores. The cache state is `built`, `hit`, `fallback` or `bypass`. Timing fields in milliseconds include create, archive acquisition, replay (including transfer), extraction within replay, image commit and final launch, where applicable. Total runs through registration and excludes service startup and preview publication. Some operations overlap. A worker restart rebuilds the index from local Docker labels. Stale hints, missing layers and failures to commit fall back to the verified archive.
 
+The worker checks the workdir setup command and verifies that the cached container is still running before reporting a successful launch. On failure it withdraws the image from placement, attempts a non-forced removal and falls back to the verified archive. An image still in use counts against the worker's cache limits. These startup checks do not replace application readiness checks.
+
+### Validate the Sysbox worker image
+
+Before enabling the cache on a new host type, exercise a full commit and restore. Verify the base executable, an application file, and a second independent restore from the same generation. Check the effective UID mapping, capabilities, no-new-privileges, seccomp and AppArmor inside a running sandbox. A successful Docker commit alone does not establish that the image can boot.
+
+On Ubuntu 22.04 with kernel 5.15, Docker 29.4, overlay2 and Sysbox 0.7.2, a test host without shiftfs or ID-mapped overlay mounts produced a derived image with zero-filled base executables. On that host, disabling Sysbox rootfs cloning restored correct commits at the cost of slower container creation. The tested Sysbox manager options were `--disable-shiftfs --disable-inner-image-preload --disable-rootfs-cloning --syscont-mode=false --honor-caps`. This profile targets ordinary application containers. Workloads that need systemd or nested Docker require separate validation. Test the runtime on a dedicated worker before changing a shared daemon.
+
 ### Prewarm portable restore images
 
 Enable this on the control plane with S3 enabled and `cluster.restoreCache` configured on participating workers. Keep the same base images (ideally immutable digests) present on each host. Omitting `prewarm` preserves on-demand behavior.

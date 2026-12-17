@@ -143,6 +143,20 @@ it('limits bytes and count, evicts least recently used images and respects in-us
   expect(await cache.seal('b', 'f'.repeat(64), base)).toBeUndefined();
   expect(cache.keys()).toEqual([key]);
 });
+it('withdraws failed images and never forces removal of a busy or foreign image', async () => {
+  for (const kind of ['free', 'busy', 'foreign']) {
+    const { cache, rows } = fixture();
+    const id = (await cache.seal('stage', key, base))!;
+    if (kind === 'busy') rows.get(id).busy = true;
+    if (kind === 'foreign')
+      rows.get(id).Config.Labels['operator.restore.owner'] = 'other';
+    await cache.invalidate(id);
+    expect(cache.keys()).toEqual([]);
+    expect(await cache.lookup(key, base)).toBeUndefined();
+    expect(rows.has(id)).toBe(kind !== 'free');
+  }
+});
+
 it('protects earlier prewarm targets and reconciles an external image prune', async () => {
   const { cache, rows } = fixture(4, 1);
   await cache.seal('first', key, base);

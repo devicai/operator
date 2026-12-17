@@ -373,7 +373,12 @@ export class DockerRuntimeProvider implements RuntimeProvider {
 
       const sandbox = this.cacheSandbox(cfg.name, container);
       // Make sure the workdir exists. Some images ship without /workspace.
-      await sandbox.exec(`mkdir -p ${shellEscape(cfg.workdir)}`);
+      const setup = await sandbox.exec(`mkdir -p ${shellEscape(cfg.workdir)}`);
+      // A cached image can pass Docker's start call and immediately exit.
+      // Let the worker fall back to the verified archive before publication.
+      if (cachedId && (setup.code !== 0 || !(await container.inspect()).State.Running)) {
+        throw new Error('Cached restore image failed its startup check');
+      }
       return sandbox;
     } catch (err) {
       if (filtered) await this.remove(cfg.name);

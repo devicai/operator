@@ -181,8 +181,9 @@ class Worker {
       await this.launch(cfg, id);
       return true;
     } catch {
-      // A prune or base retag between lookup and create is a cold miss.
+      // Never publish a failed restore or route other requests to this image.
       await this.runtime.remove(cfg.name);
+      await this.cache?.invalidate(id);
       return false;
     }
   }
