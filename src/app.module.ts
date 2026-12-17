@@ -1,3 +1,4 @@
+import { OpenStackController } from './cluster/openstack/openstack.controller';
 import { Global, Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { ScheduleModule } from '@nestjs/schedule';
@@ -53,7 +54,10 @@ applyExtensions(SnapshotSchema, 'Snapshot', config.extensions.properties);
     HotPoolModule,
     IngressModule,
   ],
-  controllers: [HealthController, UsageController],
+  controllers: [
+    HealthController, UsageController,
+    ...(config.cluster?.role === 'control-plane' && config.cluster.openstack ? [OpenStackController] : []),
+  ],
   providers: [
     { provide: CONFIG, useValue: config },
     { provide: EXTENSIONS_TOKEN, useValue: config.extensions.properties },

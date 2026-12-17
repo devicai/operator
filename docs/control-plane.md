@@ -2,6 +2,10 @@
 
 **Experimental.** The binary supports three roles. Omit `cluster` or specify `cluster.role: standalone` to keep the single-host service. Use one `control-plane` process and one or more `worker` processes for distributed Docker execution. Use a dedicated MongoDB database, Redis namespace and object prefix. Never point a standalone process at a cluster database. The startup recovery code belongs exclusively to its single writer.
 
+## Additional capacity
+
+See [OpenStack workers](openstack.md) to add temporary machines to a static cluster or start with an empty S3-backed pool. The static certificate and volume rules below continue to apply to permanent workers.
+
 ## Configuration
 
 Start with the same build and image allowlist on each machine. The examples below show the relevant entries in separate config files. Give the controller its own API and ingress credentials and TLS server certificate. Mount the worker CA, certificate and private key read-only on each host. Each worker certificate needs an exact DNS SAN matching its allowlisted ID, such as `worker-a`. The server certificate must cover the configured controller hostname. Use a private CA dedicated to Operator. Each instance only needs its own private key.

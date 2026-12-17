@@ -261,6 +261,7 @@ export interface RuntimeProvider {
   prewarmInventory?: import('../cluster/controller').ControllerRuntime['prewarmInventory'];
   reservePrewarm?: import('../cluster/controller').ControllerRuntime['reservePrewarm'];
   onEnrolled?: (id: string) => void;
+  isElastic?(name: string): boolean;
   plan?: import('../cluster/controller').ControllerRuntime['plan'];
   cancel?(name: string): void;
   workers?: import('../cluster/controller').ControllerRuntime['workers'];

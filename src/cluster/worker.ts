@@ -75,6 +75,7 @@ class Worker {
     );
     return queued;
   }
+  private retired = false;
   private nextCacheRefresh = 0;
   private lastContact = 0;
   private readonly incarnation = randomUUID();
@@ -135,7 +136,7 @@ class Worker {
       capacity: this.c.capacity,
       used,
       freeDiskMib: quantity(fs.bavail * fs.bsize),
-      draining: this.c.draining,
+      draining: this.c.draining || this.retired,
       incarnation: this.incarnation,
       ...(this.cache && {
         cacheKeys: this.cache.keys(),
@@ -343,6 +344,19 @@ class Worker {
     }
     if (Date.now() - this.lastContact >= 15000)
       throw Error('Expired worker session');
+    if (op === 'retire') {
+      // Serialize against create, start and restore. Exited containers may
+      // still contain the only recoverable copy of a session.
+      return this.serialize(async () => {
+        const empty = !this.staging.size && !(await this.inventory()).length;
+        if (empty) this.retired = true;
+        reply(stream, {
+          empty,
+          volume: this.volume.pin.volume,
+          incarnation: this.incarnation,
+        });
+      });
+    }
     if (op === 'list') {
       return reply(
         stream,

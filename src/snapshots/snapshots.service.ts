@@ -708,6 +708,8 @@ export class SnapshotsService implements OnModuleInit {
     const sandbox = await this.getSandboxInstance(sandboxDoc);
     if (dto.storage === 's3' && !this.remote)
       throw new BadRequestException('S3 is not configured');
+    if (dto.storage === 'local' && this.runtime.isElastic?.(sandboxDoc.name))
+      throw new BadRequestException('OpenStack workers require S3 snapshots');
     if (dto.storage === 'local' && this.remote && !this.runtime.storePinned)
       throw new BadRequestException('Per-snapshot local placement needs the control plane');
     this.checkReplicas(dto.minReplicas, dto.storage !== 'local' && !sandboxDoc.browserEnabled && !!this.remote);

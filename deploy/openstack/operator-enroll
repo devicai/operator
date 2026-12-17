@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Run once, as root from cloud-init on a prepared OpenStack worker."""
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def main():
+    os.umask(0o077)
+    ticket = Path(sys.argv[1])
+    job = json.loads(ticket.read_text())
+    ticket.unlink()
+    if not job["url"].startswith("https://"):
+        raise ValueError("Enrollment requires TLS")
+    directory = Path("/etc/operator")
+    config = json.loads((directory / "template.json").read_text())
+    if config["cluster"]["role"] != "worker":
+        raise ValueError("Expected a worker configuration")
+    private = directory / "worker.key"
+    if private.exists():
+        raise ValueError("Refusing to overwrite an existing identity")
+    subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1", "-out", private], check=True)
+    public = subprocess.check_output(["openssl", "pkey", "-in", private, "-pubout"])
+    client = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), NoRedirect(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    # cloud-init gets this UUID from the OpenStack datasource. Never accept
+    # a server ID supplied by the enrollment response.
+    server = Path("/var/lib/cloud/data/instance-id").read_text().strip()
+    body = json.dumps(dict(worker=job["worker"], serverId=server,
+                           publicKey=public.decode())).encode()
+    request = urllib.request.Request(job["url"], body, {
+        "Content-Type": "application/json",
+        "X-Operator-Bootstrap": job["secret"],
+    })
+    for attempt in range(120):
+        try:
+            with client.open(request, timeout=15) as response:
+                result = json.load(response)
+            break
+        except urllib.error.HTTPError as error:
+            if error.code not in (403, 429, 502, 503, 504):
+                raise
+        except urllib.error.URLError:
+            pass
+        time.sleep(3)
+    else:
+        raise RuntimeError("Enrollment timed out")
+    (directory / "worker.pem").write_text(result["certificate"])
+    config["cluster"].update(id=job["worker"], pool=result["pool"],
+                             capacity=result["capacity"], port=result["port"])
+    (directory / "config.yml").write_text(json.dumps(config))
+    subprocess.run(["systemctl", "enable", "--now", "operator-worker.service"], check=True)
+
+
+if __name__ == "__main__":
+    main()
