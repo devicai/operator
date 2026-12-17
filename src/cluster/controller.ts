@@ -1,3 +1,4 @@
+import { compatibleWorker } from './openstack/profile';
 import { CapacityPending, RequestCapacity } from './openstack/demand';
 import { Logger } from '@nestjs/common';
 import { connect } from 'node:http2';
@@ -252,6 +253,7 @@ export class ControllerRuntime implements RuntimeProvider {
         used,
         draining:
           !!managed?.draining ||
+          (!!managed && !compatibleWorker(p.status)) ||
           p.status.draining ||
           p.status.captureVersion !== 2,
       });

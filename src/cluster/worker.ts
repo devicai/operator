@@ -129,6 +129,7 @@ class Worker {
     }
     return {
       captureVersion: 2,
+      dockerRuntime: this.config.runtime.docker?.runtime ?? 'sysbox-runc',
       id: this.c.id,
       volume: this.volume.pin.volume,
       platform: process.platform + '/' + process.arch,

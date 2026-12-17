@@ -108,6 +108,8 @@ The worker checks the workdir setup command and verifies that the cached contain
 
 Before enabling the cache on a new host type, exercise a full commit and restore. Verify the base executable, an application file, and a second independent restore from the same generation. Check the effective UID mapping, capabilities, no-new-privileges, seccomp and AppArmor inside a running sandbox. A successful Docker commit alone does not establish that the image can boot.
 
+The following workaround applies to static workers only. [OpenStack workers](openstack.md#required-host-profile) require ID-mapped OverlayFS and rootfs cloning enabled.
+
 On Ubuntu 22.04 with kernel 5.15, Docker 29.4, overlay2 and Sysbox 0.7.2, a test host without shiftfs or ID-mapped overlay mounts produced a derived image with zero-filled base executables. On that host, disabling Sysbox rootfs cloning restored correct commits at the cost of slower container creation. The tested Sysbox manager options were `--disable-shiftfs --disable-inner-image-preload --disable-rootfs-cloning --syscont-mode=false --honor-caps`. This profile targets ordinary application containers. Workloads that need systemd or nested Docker require separate validation. Test the runtime on a dedicated worker before changing a shared daemon.
 
 ### Prewarm portable restore images

@@ -4,6 +4,7 @@ import {
   Logger,
   NotFoundException,
   ServiceUnavailableException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { mongo } from 'mongoose';
@@ -11,6 +12,12 @@ import type { ControllerRuntime } from '../controller';
 import { Capacity, dimensions, fits } from '../placement';
 import { digest, issue } from './enrollment';
 import { Nova, ProviderError } from './nova';
+import {
+  compatibleWorker,
+  failureReason,
+  hostProfile,
+  HostProfile,
+} from './profile';
 import type { OpenStackSettings } from './settings';
 
 type State =
@@ -36,6 +43,7 @@ interface Host {
   ticket?: string;
   serverId?: string;
   fingerprint?: string;
+  profile?: HostProfile;
   volume?: string;
   joined?: number;
   ended?: number;
@@ -91,7 +99,7 @@ export class OpenStackPool {
       this.runtime.authorize(
         h._id,
         h.fingerprint,
-        h.state !== 'ready',
+        h.state !== 'ready' || !hostProfile.safeParse(h.profile).success,
         h.volume,
       );
     else this.runtime.revoke(h._id);
@@ -272,7 +280,8 @@ export class OpenStackPool {
     id: string,
     serverId: string,
     secret: string,
-    publicKey: string,
+    publicKey: string | undefined,
+    report: unknown,
   ) {
     const check = {
       _id: id,
@@ -287,8 +296,30 @@ export class OpenStackPool {
       if (!h || this.overdue(h)) throw new ForbiddenException();
       const server = await this.nova.get(h);
       if (server?.status !== 'ACTIVE') throw new ServiceUnavailableException();
+      // A failure report can retire only a never-admitted VM with a valid
+      // one-use ticket and a matching Nova identity. Never trust a client ID alone.
+      const profile = hostProfile.safeParse(report);
+      const image = server.image;
+      const expectedImage =
+        image &&
+        typeof image === 'object' &&
+        'id' in image &&
+        image.id === this.c.imageId;
+      if (!profile.success || !expectedImage) {
+        const reason = expectedImage
+          ? failureReason(report)
+          : 'Unexpected Nova worker image';
+        await this.change(h, { state: 'deleting', reason });
+        this.schedule();
+        throw new UnprocessableEntityException(reason);
+      }
+      if (!publicKey) throw new ForbiddenException();
       const { certificate, fingerprint } = await issue(this.c, id, publicKey);
-      await this.change(h, { state: 'joining', fingerprint });
+      await this.change(h, {
+        state: 'joining',
+        fingerprint,
+        profile: profile.data,
+      });
       return {
         certificate,
         capacity: this.c.capacity,
@@ -374,6 +405,13 @@ export class OpenStackPool {
         w.captureVersion === 2 &&
         !this.overdue(h)
       ) {
+        if (!hostProfile.safeParse(h.profile).success || !compatibleWorker(w)) {
+          await this.change(h, {
+            state: 'deleting',
+            reason: 'Incompatible worker heartbeat',
+          });
+          return;
+        }
         await this.change(h, {
           state: 'ready',
           joined: Date.now(),
@@ -396,6 +434,16 @@ export class OpenStackPool {
       });
     }
     if (h.state === 'ready') {
+      // Preserve workloads already admitted by an earlier release. These
+      // workers can reconnect for recovery and explicit drain, never placement.
+      if (
+        !hostProfile.safeParse(h.profile).success ||
+        (w && !compatibleWorker(w))
+      ) {
+        this.idle.delete(id);
+        this.blocked.set(id, 'Incompatible worker profile, drain and replace');
+        return;
+      }
       const now = Date.now();
       if (
         !w ||
@@ -519,6 +567,7 @@ export class OpenStackPool {
       createdAt: new Date(h.created),
       joinedAt: h.joined ? new Date(h.joined) : undefined,
       removedAt: h.ended ? new Date(h.ended) : undefined,
+      profile: h.profile,
       reason: h.reason,
       blocked: this.blocked.get(h._id),
       hourlyEur: h.rate,

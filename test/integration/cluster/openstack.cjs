@@ -107,6 +107,7 @@ async function cloud(url, opts) {
     servers.set(id, {
       id,
       name: server.name,
+      image: { id: server.imageRef },
       metadata: server.metadata,
       status: 'ACTIVE',
     });
@@ -259,7 +260,7 @@ async function run() {
           enrollmentUrl:
             'https://enroll.invalid/api/v1/cluster/openstack/enroll',
           maxWorkers: 1,
-          maxStartsPerHour: 3,
+          maxStartsPerHour: 6,
           hourlyEur: 0.1,
           maxHourlyEur: 0.1,
           bootSeconds: 90,
@@ -343,7 +344,16 @@ async function run() {
   const { publicKey, privateKey } = generateKeyPairSync('ec', {
     namedCurve: 'prime256v1',
   });
+  // Emulate the trusted host report. The lab tests the real enrollment,
+  // scheduling, storage and removal APIs without requiring Sysbox on the Mac.
+  const profile = {
+    kernel: '6.8.0',
+    driver: 'overlay2',
+    runtime: 'sysbox-runc',
+    idmappedOverlay: true,
+  };
   const data = {
+    profile,
     worker: workerId,
     serverId,
     publicKey: publicKey.export({ format: 'pem', type: 'spki' }),
@@ -355,7 +365,18 @@ async function run() {
     403,
     bootstrap,
   );
+  await api(
+    route + '/enroll',
+    { worker: workerId, serverId, profile: { error: 'kernel' } },
+    403,
+    {
+      ...bootstrap,
+      'x-operator-bootstrap': unique(),
+    },
+  );
+  assert.equal((await current()).state, 'booting');
   const enrolled = await api(route + '/enroll', data, 200, bootstrap);
+  assert.deepEqual((await current()).profile, profile);
   await api(route + '/enroll', data, 403, bootstrap);
   const status = JSON.stringify(await current());
   assert(
@@ -374,7 +395,7 @@ async function run() {
   fs.writeFileSync(
     worker + '/config.yml',
     JSON.stringify({
-      runtime: { type: 'docker', docker: { runtime: 'runc' } },
+      runtime: { type: 'docker', docker: { runtime: 'sysbox-runc' } },
       mcp: { enabled: false },
       cluster: {
         role: 'worker',
@@ -386,8 +407,24 @@ async function run() {
         ca: '/worker/ca.pem',
         key: '/worker/worker.key',
         capacity: enrolled.capacity,
+        restoreCache: { maxMib: 1024, maxEntries: 2 },
       },
     }),
+  );
+  // The host runtime is simulated only in this test process. Keep Docker's
+  // container creation, execution and filesystem real, using local runc.
+  fs.writeFileSync(
+    worker + '/runtime.cjs',
+    `
+    const Docker = require('/app/node_modules/dockerode');
+    const create = Docker.prototype.createContainer;
+    Docker.prototype.createContainer = function(opts, ...args) {
+      if (opts.HostConfig.Runtime !== 'sysbox-runc') throw Error('Wrong runtime');
+      return create.call(this, {
+        ...opts, HostConfig: {...opts.HostConfig, Runtime: 'runc'}
+      }, ...args);
+    };
+  `,
   );
   workerContainer = docker(
     'run',
@@ -412,6 +449,8 @@ async function run() {
     '/worker',
     images[0],
     'node',
+    '--require',
+    '/worker/runtime.cjs',
     '/app/dist/main',
   );
   const creation = api('sandboxes', request, 201, { Prefer: 'wait=30' });
@@ -420,6 +459,28 @@ async function run() {
   console.log('PASS one-use enrollment and worker mTLS');
 
   assert.equal(box.metadata.workerId, workerId);
+  const managed = db.collection('operator_openstack_workers');
+  if (process.env.QA_AUTO_RETIRE === '1') {
+    // Simulate upgrading a controller with a live worker from an older image.
+    await managed.updateOne({ _id: workerId }, { $unset: { profile: '' } });
+    await eventually(async () => {
+      const h = await current();
+      return h.heartbeat?.draining && h.blocked?.includes('drain and replace');
+    });
+    assert.equal((await current()).state, 'ready');
+    assert.equal(deletes, 0);
+    const live = await api('sandboxes/' + box.sandboxId + '/command', {
+      command: 'echo still-running',
+    });
+    assert.equal(live.stdout.trim(), 'still-running');
+    await managed.updateOne({ _id: workerId }, { $set: { profile } });
+    await eventually(
+      async () => (await current()).heartbeat?.draining === false,
+    );
+    console.log(
+      'PASS legacy worker fenced while existing sandbox stays usable',
+    );
+  }
   await api('snapshots', { sandboxId: box.sandboxId, storage: 'local' }, 400);
   const cmd = await api('sandboxes/' + box.sandboxId + '/command', {
     command: 'echo openstack-qa > /workspace/test && cat /workspace/test',
@@ -490,7 +551,6 @@ async function run() {
   ]);
   assert.equal(a.id, b.id);
   assert.equal(launches, 2);
-  const managed = db.collection('operator_openstack_workers');
   const machine = servers.get(a.serverId);
   const nonce = machine.metadata.operator_nonce;
   machine.metadata.operator_nonce = unique();
@@ -520,6 +580,33 @@ async function run() {
   await eventually(async () => (await current()).state === 'removed');
   assert.equal((await current()).reason, 'Nova build failed');
   assert.equal(deletes, 3);
+  for (const [report, wrongImage, reason] of [
+    [{ error: 'idmapped-overlay' }, false, 'idmapped-overlay'],
+    [undefined, false, 'missing report'],
+    [profile, true, 'Nova worker image'],
+  ]) {
+    const host = await api(route + '/workers', {}, 202, {
+      ...headers,
+      'idempotency-key': unique(),
+    });
+    if (wrongImage) servers.get(host.serverId).image.id = randomUUID();
+    const ticket = { 'x-api-key': '', 'x-operator-bootstrap': job.secret };
+    const body = {
+      worker: host.id,
+      serverId: host.serverId,
+      profile: report,
+      ...(report?.error ? {} : { publicKey: data.publicKey }),
+    };
+    await api(route + '/enroll', body, 422, ticket);
+    await api(route + '/enroll', body, 403, ticket);
+    await eventually(async () => (await current()).state === 'removed');
+    assert((await current()).reason.includes(reason));
+    assert.equal((await current()).joinedAt, undefined);
+  }
+  assert.equal(deletes, 6);
+  console.log(
+    'PASS incompatible host, legacy bootstrap and unexpected image removed before placement',
+  );
   await api(route + '/workers', {}, 409, {
     ...headers,
     'idempotency-key': unique(),
@@ -554,6 +641,25 @@ run()
         );
         if (testIds.has(owner.split('.')[0])) docker('rm', '-f', id);
       }
+    for (const ref of docker(
+      'image',
+      'ls',
+      '--format',
+      '{{.Repository}}:{{.Tag}}',
+      'operator-worker-cache',
+    )
+      .split('\n')
+      .filter(Boolean)) {
+      const owner = docker(
+        'image',
+        'inspect',
+        ref,
+        '--format',
+        '{{index .Config.Labels "operator.restore.owner"}}',
+      );
+      if (testIds.has(owner.split('.')[0]))
+        docker('image', 'rm', '--no-prune', ref);
+    }
     s3?.close();
     for (const d of deps)
       if (d.exitCode === null) {

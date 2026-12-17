@@ -39,7 +39,8 @@ const enrollment = z
   .object({
     worker: id,
     serverId: z.string().uuid(),
-    publicKey: z.string().max(512),
+    publicKey: z.string().min(1).max(512).optional(),
+    profile: z.unknown().optional(),
   })
   .strict();
 
@@ -145,7 +146,9 @@ export class OpenStackController {
     const data = enrollment.safeParse(body);
     if (!ticket || !/^[a-f0-9]{64}$/.test(ticket) || !data.success)
       throw new ForbiddenException();
-    const { worker, serverId, publicKey } = data.data;
-    return this.safe(this.pool.enroll(worker, serverId, ticket, publicKey));
+    const { worker, serverId, publicKey, profile } = data.data;
+    return this.safe(
+      this.pool.enroll(worker, serverId, ticket, publicKey, profile),
+    );
   }
 }

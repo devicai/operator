@@ -4,13 +4,33 @@ This experimental pool belongs to the existing [single control plane](control-pl
 
 ## Prepare a worker image
 
-Create a private Linux image for the selected region and platform. Use a disposable builder with cloud-init configured for the OpenStack datasource. The image must already contain Docker, the configured isolation runtime, Python 3, OpenSSL, systemd, the matching Operator image and the permitted sandbox images. Preloading these avoids registry pulls during a burst.
+Create a private Linux image for the selected region and platform. Use a disposable builder with cloud-init configured for the OpenStack datasource. The image must already contain Docker, Sysbox, Python 3, OpenSSL, systemd with journald, the matching Operator image and the permitted sandbox images. Preloading these avoids registry pulls during a burst.
 
 1. Copy [operator-enroll](../deploy/openstack/operator-enroll) to `/usr/local/sbin/operator-enroll` with mode 0755 and [operator-worker.service](../deploy/openstack/operator-worker.service) to `/etc/systemd/system/`. Keep the service disabled until enrollment.
-2. Install [template.json](../deploy/openstack/template.json) as `/etc/operator/template.json`. Set the private controller DNS name covered by its server certificate. Match the static workers' Docker runtime, hardening, image allowlist, optional browser image and traffic rules. Install the CA for the **controller server** at `/etc/operator/ca.pem`. Trust the private enrollment endpoint's HTTPS certificate in the OS trust store.
+2. Install [template.json](../deploy/openstack/template.json) as `/etc/operator/template.json`. Set the private controller DNS name covered by its server certificate. Keep `sysbox-runc` and configure the local restore cache to fit the machine. Apply the required hardening, image allowlist, optional browser image and traffic rules. Install the CA for the **controller server** at `/etc/operator/ca.pem`. Trust the private enrollment endpoint's HTTPS certificate in the OS trust store.
 3. Set `OPERATOR_IMAGE` in `/etc/operator/image.env` to the preloaded Operator image pinned by digest. Create `/var/lib/operator` on the Docker data filesystem. Keep both directories root-owned and private. Leave worker keys, issued certificates, generated config, .operator-volume markers and cloud credentials out of the image. Clean cloud-init state before capturing the image. Verify new instances receive their own UUID in `/var/lib/cloud/data/instance-id`.
 4. Configure a private network and a security group. Allow the worker to reach the enrollment HTTPS endpoint and the controller RPC port. A worker needs no inbound listener. Block access from sandbox networks to instance metadata, host management and the controller network. Validate those rules on the prepared image. Never expose the Docker socket to a sandbox.
 5. Give the controller OpenSSL 3 or later and an isolated client certificate issuer. Mount its certificate and signing key read-only and add the issuer certificate to `cluster.ca` alongside any static worker trust roots. The issuer signs only EC P-256 worker public keys. Only the controller needs signing permission. Restrict HTTPS access to the enrollment path to the worker network and redact bootstrap and admin headers in proxy logs.
+
+### Required host profile
+
+The same checks apply to manual and automatic OpenStack workers. Operator requires a Linux kernel of at least 6.8, the local Docker socket at `/var/run/docker.sock`, the `overlay2` storage driver and the registered `sysbox-runc` executable. The kernel floor is an Operator policy. Pin tested package versions in your private image. The checks allow newer patch releases.
+
+Enable Docker, `sysbox-mgr.service` and `sysbox-fs.service` at boot. Keep ID-mapped mounts, OverlayFS on those mounts and rootfs cloning enabled. The bootstrap checks the manager arguments for [`--disable-idmapped-mount`](https://github.com/nestybox/sysbox/blob/master/docs/user-guide/configuration.md#disabling-id-mapped-mounts-on-sysbox), `--disable-ovfs-on-idmapped-mount` and `--disable-rootfs-cloning`. The current manager invocation must log `Overlayfs on ID-mapped mounts supported by kernel: yes`. A missing or rotated journal entry fails the check. Preserve that entry for the lifetime of the service.
+
+Run the following on the builder before capturing the image. This reads the template and probes the running host without contacting the controller or creating a key.
+
+```sh
+sudo /usr/local/sbin/operator-enroll --check
+```
+
+Run the [commit and restore checks](control-plane.md#validate-the-sysbox-worker-image) on a disposable copy. Measure the first S3 restore and a second independent restore of the same generation. Check `metadata.restoreTiming` for a cache hit on the second run. Host compatibility alone cannot predict startup latency.
+
+The controller verifies the active Nova server, ownership metadata, one-time ticket and `server.image.id` against the configured Glance UUID before signing a worker certificate. Booting from a volume without a Glance image ID is unsupported. The host report comes from the trusted bootstrap program. Restrict who can publish images, change the boot configuration and access instance metadata. This check provides no independent hardware attestation.
+
+An authenticated failure, a missing profile or an unexpected image returns HTTP 422 and schedules verified removal before placement. A VM unable to report follows the boot timeout. Restarting the worker service runs `operator-enroll --check-config` on its generated configuration. The controller checks the runtime and restore cache on every mTLS heartbeat. Inspect `profile`, `reason`, `blocked` and `heartbeat.draining` via `GET /cluster/openstack`.
+
+**Upgrading an existing pool.** Prepare the new image and drain the old workers before changing the controller and image UUID. An already admitted worker with a missing profile or an incompatible heartbeat stops receiving new placements. Existing sessions can finish while it stays connected. It continues to count against the budget until explicitly drained and removed. Static workers and standalone deployments are unaffected.
 
 ## Enable manual provisioning
 
@@ -72,12 +92,13 @@ The configured EUR rates are estimates. Status meters elapsed time from request 
 
 ## Verify locally
 
-Build with Node 24 and run the following on an isolated Docker host with OpenSSL, mongod and redis-server available. Cache `node:24-bookworm-slim` and `node:22-alpine` first or set `QA_OPERATOR_NODE` and `QA_IMAGE` to compatible local images.
+Build with Node 24 and run the following on an isolated Docker host with Python 3, OpenSSL, mongod and redis-server available. Cache `node:24-bookworm-slim` and `node:22-alpine` first or set `QA_OPERATOR_NODE` and `QA_IMAGE` to compatible local images.
 
 ```sh
 yarn build
+python3 -B test/integration/cluster/test_openstack_profile.py
 node test/integration/cluster/openstack.cjs
 QA_AUTO_RETIRE=1 node test/integration/cluster/openstack.cjs
 ```
 
-The tests use the real API, TLS worker, Docker sandbox, Redis and MongoDB. They emulate Keystone, Nova and S3. They exercise manual and automatic retirement separately. They do not run cloud-init or a paid VM. Before production, verify the prepared image, project permissions, actual network rules, cloud-init, a portable restore and billed deletion on a single isolated host.
+The tests use the real API, TLS worker, Docker sandbox, Redis and MongoDB. They emulate Keystone, Nova, S3 and the host probes. The local test worker checks that Operator requested Sysbox and runs containers with local `runc`. The two runs exercise manual and automatic retirement separately. Before production, verify the prepared image, actual Sysbox behavior, project permissions, network rules, cloud-init, a portable restore and billed deletion on a single isolated host.

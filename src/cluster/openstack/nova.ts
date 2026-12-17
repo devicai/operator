@@ -7,6 +7,8 @@ const server = z.object({
   name: z.string(),
   status: z.string(),
   metadata: z.record(z.string(), z.string()),
+  // Nova may omit the image on failed builds. Cleanup still uses UUID and tags.
+  image: z.unknown().optional(),
 });
 type Server = z.infer<typeof server>;
 const token = z.object({
