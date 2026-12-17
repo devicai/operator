@@ -49,6 +49,8 @@ def profile(config):
     registered = info.get("Runtimes", {}).get("sysbox-runc", {})
     require(info.get("OSType") == "linux" and info.get("Driver") == "overlay2"
             and Path(registered.get("path", "")).name == "sysbox-runc", "docker")
+    security = {opt.split(",", 1)[0] for opt in info.get("SecurityOptions", [])}
+    require({"name=apparmor", "name=seccomp"} <= security, "docker")
     kernel = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:[-+.]|$)", info.get("KernelVersion", ""))
     require(kernel and tuple(map(int, kernel.groups()[:2])) >= (6, 8), "kernel")
 
@@ -62,12 +64,20 @@ def profile(config):
             and re.fullmatch("[0-9a-f]{32}", invocation), "sysbox")
     output("systemctl", "is-active", "--quiet", "sysbox-fs.service")
     args = Path("/proc", pid, "cmdline").read_bytes().split(b"\0")
-    for arg in args:
+    # Sysbox system containers can ignore the requested capability drop and
+    # AppArmor profile. Only admit the tested application-container mode.
+    application = {b"syscont-mode": False, b"honor-caps": False}
+    for arg in args[1:]:
         option, _, value = arg.partition(b"=")
-        if option.lstrip(b"-") in (b"disable-idmapped-mount",
-                                  b"disable-ovfs-on-idmapped-mount",
-                                  b"disable-rootfs-cloning"):
+        option = option.lstrip(b"-")
+        if option in application:
+            allowed = (b"false", b"0") if option == b"syscont-mode" else (b"", b"true", b"1")
+            require(value.lower() in allowed, "sysbox")
+            application[option] = True
+        if option in (b"disable-idmapped-mount", b"disable-ovfs-on-idmapped-mount",
+                      b"disable-rootfs-cloning"):
             require(value.lower() in (b"false", b"0"), "sysbox")
+    require(all(application.values()), "sysbox")
     marker = "Overlayfs on ID-mapped mounts supported by kernel:"
     evidence = output("journalctl", "--boot=0", "--no-pager", "--quiet",
                       "--output=cat", "--lines=1", "--grep=" + marker,

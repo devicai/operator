@@ -20,12 +20,13 @@ class HostProfile(unittest.TestCase):
     def setUp(self):
         self.config = json.loads((DEPLOY / "template.json").read_text())
         self.docker = {"KernelVersion": "6.8.0-147-generic", "OSType": "linux",
+                       "SecurityOptions": ["name=seccomp,profile=builtin", "name=apparmor"],
                        "Driver": "overlay2",
                        "Runtimes": {"sysbox-runc": {"path": "/usr/bin/sysbox-runc"}}}
         self.invocation = "a" * 32
         self.manager = "ActiveState=active\nMainPID=123\nInvocationID=" + self.invocation
         self.journal = 'level=info msg="Overlayfs on ID-mapped mounts supported by kernel: yes"'
-        self.argv = b"/usr/bin/sysbox-mgr\0--honor-caps\0"
+        self.argv = b"/usr/bin/sysbox-mgr\0--syscont-mode=false\0--honor-caps\0"
 
     def command(self, *args):
         if args[0] == "docker":
@@ -46,7 +47,7 @@ class HostProfile(unittest.TestCase):
                 patch.object(Path, "read_bytes", return_value=self.argv):
             return probe(self.config)
 
-    def test_production_shape_and_newer_kernels(self):
+    def test_application_mode_and_newer_kernels(self):
         self.assertEqual(self.verify(), dict(kernel="6.8.0", runtime="sysbox-runc",
                                              driver="overlay2", idmappedOverlay=True))
         self.docker["KernelVersion"] = "6.14.2-cloud"
@@ -73,15 +74,30 @@ class HostProfile(unittest.TestCase):
                 self.verify()
 
     def test_disabled_manager_features_and_stale_service(self):
+        baseline = self.argv
         for arg in (b"--disable-ovfs-on-idmapped-mount", b"--disable-idmapped-mount=true",
                     b"--disable-rootfs-cloning"):
-            self.argv = b"sysbox-mgr\0" + arg + b"\0"
+            self.argv = baseline + arg + b"\0"
             with self.assertRaisesRegex(Incompatible, "sysbox"):
                 self.verify()
-        self.argv = b"sysbox-mgr\0"
+        self.argv = baseline
         self.manager = self.manager.replace("=active", "=inactive")
         with self.assertRaisesRegex(Incompatible, "sysbox"):
             self.verify()
+
+    def test_system_containers_and_overrides_are_rejected(self):
+        for args in (b"", b"--honor-caps", b"--syscont-mode=false",
+                     b"--syscont-mode=true\0--honor-caps",
+                     b"--syscont-mode=false\0--honor-caps\0--honor-caps=false"):
+            self.argv = b"sysbox-mgr\0" + args + b"\0"
+            with self.assertRaisesRegex(Incompatible, "sysbox"):
+                self.verify()
+
+    def test_required_docker_security_options(self):
+        for only in ("name=seccomp,profile=builtin", "name=apparmor"):
+            self.docker["SecurityOptions"] = [only]
+            with self.assertRaisesRegex(Incompatible, "docker"):
+                self.verify()
 
     def test_wrong_template_or_alternate_socket(self):
         docker = self.config["runtime"]["docker"]

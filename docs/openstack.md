@@ -18,11 +18,22 @@ The same checks apply to manual and automatic OpenStack workers. Operator requir
 
 Enable Docker, `sysbox-mgr.service` and `sysbox-fs.service` at boot. Keep ID-mapped mounts, OverlayFS on those mounts and rootfs cloning enabled. The bootstrap checks the manager arguments for [`--disable-idmapped-mount`](https://github.com/nestybox/sysbox/blob/master/docs/user-guide/configuration.md#disabling-id-mapped-mounts-on-sysbox), `--disable-ovfs-on-idmapped-mount` and `--disable-rootfs-cloning`. The current manager invocation must log `Overlayfs on ID-mapped mounts supported by kernel: yes`. A missing or rotated journal entry fails the check. Preserve that entry for the lifetime of the service.
 
-Run the following on the builder before capturing the image. This reads the template and probes the running host without contacting the controller or creating a key.
+Use application-container mode. In a Sysbox 0.7.0 test the default system container retained capabilities in its own user namespace and reported `unconfined` even with Docker's `--cap-drop ALL` and `--security-opt apparmor=docker-default`. The bootstrap requires explicit `--syscont-mode=false` and `--honor-caps`, plus Docker support for AppArmor and seccomp. This profile targets applications that do not need nested Docker or systemd.
+
+On a **disposable, empty Ubuntu builder** with the packaged Sysbox service, review the [tested unit override](../deploy/openstack/10-application.conf). It replaces the manager command. Preserve any other required site-specific options. Never restart Sysbox on a shared daemon with active workloads. From the repository root, install the override and probe the host before capturing its image.
 
 ```sh
+sudo install -D -m 0644 deploy/openstack/10-application.conf /etc/systemd/system/sysbox-mgr.service.d/10-application.conf
+sudo systemctl daemon-reload
+sudo systemctl restart sysbox
 sudo /usr/local/sbin/operator-enroll --check
+# Exercise a trusted, preloaded Debian-based Node.js image on this builder.
+sudo deploy/openstack/verify-sandbox node:24
 ```
+
+The second command uses the local Docker socket and does not pull an image. It runs the base image, checks the sandbox controls, writes a marker, commits the container and checks two independent launches of the derived image. It removes its temporary container and derived image on exit. Use a disposable builder with no tenants and inspect the exit status before sealing the image.
+
+The probe reads the template and the running host without contacting the controller or creating a key. Verify the effective controls in a disposable sandbox before importing any application data. Require a remapped root UID, zero effective capabilities, `NoNewPrivs: 1`, `Seccomp: 2` and `docker-default (enforce)` in `/proc/self/attr/current`. Test with the target workload and base image. Check that the selected Glance image's minimum disk size fits each intended flavor. A compressed image made on a large builder can still require the builder's full disk capacity.
 
 Run the [commit and restore checks](control-plane.md#validate-the-sysbox-worker-image) on a disposable copy. Measure the first S3 restore and a second independent restore of the same generation. Check `metadata.restoreTiming` for a cache hit on the second run. Host compatibility alone cannot predict startup latency.
 

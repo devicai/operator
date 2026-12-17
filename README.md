@@ -773,7 +773,7 @@ Devic sends these headers automatically. No code changes needed.
 
 Omitting `cluster` keeps the standalone service. A [single control plane and Docker workers](docs/control-plane.md) can also share the API. Workers initiate mutually authenticated connections. Each snapshot can live on its originating volume or move between eligible workers through S3. Use a fresh database and Redis for the cluster.
 
-The optional [OpenStack pool](docs/openstack.md) provisions Docker workers manually or on demand. It requires S3 and explicit capacity and cost limits. Each managed worker must pass the [host checks](docs/openstack.md#required-host-profile) for Linux 6.8 or newer, Docker `overlay2`, Sysbox with ID-mapped OverlayFS and a local restore cache. Existing standalone and static deployments keep their current behavior.
+The optional [OpenStack pool](docs/openstack.md) provisions Docker workers manually or on demand. It requires S3 and explicit capacity and cost limits. Each managed worker must pass the [host checks](docs/openstack.md#required-host-profile) for Linux 6.8 or newer, Docker `overlay2` with AppArmor and seccomp, Sysbox in application mode with ID-mapped OverlayFS and a local restore cache. Existing standalone and static deployments keep their current behavior.
 
 ## Roadmap
 
