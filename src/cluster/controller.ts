@@ -19,7 +19,7 @@ import {
   WorkerStatus,
   workerName,
 } from './placement';
-import { Link, Unavailable } from './wire';
+import { Link, receiveWindow, setReceiveWindow, Unavailable } from './wire';
 import { RemoteBox } from './remote-box';
 import {
   ManagedSandboxInfo,
@@ -147,8 +147,9 @@ export class ControllerRuntime implements RuntimeProvider {
     const id = ids[0];
     const session = connect('https://' + id, {
       createConnection: () => socket,
-      settings: { enablePush: false },
+      settings: { enablePush: false, initialWindowSize: receiveWindow },
     });
+    setReceiveWindow(session);
     const peer: Peer = {
       link: new Link(session),
       last: Date.now(),

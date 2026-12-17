@@ -21,7 +21,7 @@ import { isImageAllowed } from '../runtime/admission.util';
 import { ShellCommandTimeoutError } from '../runtime/runtime-provider.interface';
 import { WorkerConfig, tlsOptions } from './config';
 import { WorkerStatus, add, empty, fits, placement } from './placement';
-import { collect, reply } from './wire';
+import { collect, receiveWindow, reply, setReceiveWindow } from './wire';
 import { Volume, measureBlob, withCaptureFile } from './volume';
 import { RestoreCache } from './restore-cache';
 
@@ -604,8 +604,12 @@ export function startWorker(config: ModuleConfig, c: WorkerConfig) {
       if (socket.alpnProtocol !== 'operator/1') return socket.destroy();
       socket.setTimeout(0);
       const session = performServerHandshake(socket, {
-        settings: { maxConcurrentStreams: 128 },
+        settings: {
+          maxConcurrentStreams: 128,
+          initialWindowSize: receiveWindow,
+        },
       });
+      setReceiveWindow(session);
       session.setTimeout(18000, () => session.destroy());
       session.on('error', () => session.destroy());
       session.on('stream', (stream, headers) => {

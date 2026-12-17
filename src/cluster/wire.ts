@@ -1,12 +1,26 @@
 import {
   ClientHttp2Session,
   ClientHttp2Stream,
+  Http2Session,
   IncomingHttpHeaders,
   ServerHttp2Stream,
 } from 'node:http2';
 import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ServiceUnavailableException } from '@nestjs/common';
+
+// Size both levels of HTTP/2 flow control. With the default 64 KiB window,
+// a snapshot transfer over a WAN stalls every few frames waiting for credit.
+// The connection window is shared by all streams on this worker link.
+export const receiveWindow = 1024 * 1024;
+export function setReceiveWindow(session: Http2Session) {
+  const apply = () => {
+    if (!session.destroyed && !session.closed)
+      session.setLocalWindowSize(receiveWindow);
+  };
+  if (session.connecting) session.once('connect', apply);
+  else apply();
+}
 
 export class Unavailable extends ServiceUnavailableException {
   constructor(message = 'Worker unavailable or operation rejected') {
