@@ -381,9 +381,19 @@ export class OpenStackPool {
         });
         return;
       }
-      if (!this.overdue(h)) return;
+      // Nova can accept the POST and then fail to schedule the VM. Only
+      // an explicit ERROR on our verified server is an early failure.
+      const overdue = this.overdue(h);
+      if (!overdue) {
+        if (h.state !== 'booting') return;
+        const server = await this.nova.get(h);
+        if (server?.status !== 'ERROR') return;
+      }
       // Neither booting nor joining has ever been allowed placement.
-      h = await this.change(h, { state: 'deleting', reason: 'Boot timed out' });
+      h = await this.change(h, {
+        state: 'deleting',
+        reason: overdue ? 'Boot timed out' : 'Nova build failed',
+      });
     }
     if (h.state === 'ready') {
       const now = Date.now();

@@ -259,7 +259,7 @@ async function run() {
           enrollmentUrl:
             'https://enroll.invalid/api/v1/cluster/openstack/enroll',
           maxWorkers: 1,
-          maxStartsPerHour: 2,
+          maxStartsPerHour: 3,
           hourlyEur: 0.1,
           maxHourlyEur: 0.1,
           bootSeconds: 90,
@@ -501,13 +501,31 @@ async function run() {
   assert.equal(deletes, 1);
   machine.metadata.operator_nonce = nonce;
   await eventually(async () => (await current()).state === 'removed');
+  assert.equal((await current()).reason, 'Boot timed out');
   assert.equal(deletes, 2);
+  const failed = await api(route + '/workers', {}, 202, {
+    ...headers,
+    'idempotency-key': unique(),
+  });
+  const rejected = servers.get(failed.serverId);
+  rejected.status = 'ERROR';
+  const expectedNonce = rejected.metadata.operator_nonce;
+  rejected.metadata.operator_nonce = unique();
+  await eventually(async () =>
+    (await current()).blocked?.includes('Verification'),
+  );
+  assert.equal((await current()).state, 'booting');
+  assert.equal(deletes, 2);
+  rejected.metadata.operator_nonce = expectedNonce;
+  await eventually(async () => (await current()).state === 'removed');
+  assert.equal((await current()).reason, 'Nova build failed');
+  assert.equal(deletes, 3);
   await api(route + '/workers', {}, 409, {
     ...headers,
     'idempotency-key': unique(),
   });
   console.log(
-    'PASS idempotent manual launch, boot timeout, metadata mismatch and hourly launch cap',
+    'PASS idempotent launch, timeout, failed Nova build, metadata mismatch and hourly launch cap',
   );
 }
 run()
