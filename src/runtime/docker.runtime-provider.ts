@@ -1145,8 +1145,11 @@ class DockerSandbox implements RuntimeSandbox {
     )
       throw new Error('ISOLATED_BROWSER_IMAGE_REQUIRED');
     // No executable, environment, filesystem path or UID comes from the caller.
-    const cleanEnv = (details.Config.Env || []).map(
-      (pair) => pair.split('=', 1)[0] + '=',
+    // Sysbox validates its own settings on exec, before env -i clears the
+    // environment for the browser. Only preserve the fixed profile entries.
+    const settings = this.ctx.sysboxApplicationMode ? applicationEnv([]) : [];
+    const cleanEnv = (details.Config.Env || []).map((pair) =>
+      settings.includes(pair) ? pair : pair.split('=', 1)[0] + '=',
     );
     return {
       Env: cleanEnv,

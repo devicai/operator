@@ -275,6 +275,34 @@ describe('DockerRuntimeProvider', () => {
         ]);
       });
 
+      it.each([false, true])(
+        'keeps the fixed runtime settings until env -i for browser exec (stream=%s)',
+        async (stream) => {
+          const container = emulateDocker();
+          const provider = await buildProvider(config());
+          const sandbox = await provider.create(request);
+          const { Env, HostConfig } = createContainer.mock.calls[0][0];
+          container.inspect.mockResolvedValue({
+            Config: {
+              Env,
+              User: '1000:18080',
+              Labels: { 'devic-sandbox.browser': 'isolated-v1' },
+            },
+            HostConfig: { ...HostConfig, Tmpfs: { '/run/devic-browser': 'rw' } },
+          });
+          const options = await (sandbox as any).browserExecOptions(stream);
+          expect(options.Env).toEqual([
+            'APP_ENV=',
+            'SYSBOX_SYSCONT_MODE=FALSE',
+            'SYSBOX_HONOR_CAPS=TRUE',
+            'SYSBOX_ALLOW_TRUSTED_XATTR=FALSE',
+          ]);
+          expect(options.Cmd.slice(0, 2)).toEqual(['/usr/bin/env', '-i']);
+          expect(options.Cmd.join(' ')).not.toContain('APP_ENV');
+          expect(options.Cmd.join(' ')).not.toContain('SYSBOX_');
+        },
+      );
+
       it('applies the same policy to offline baseline helpers', async () => {
         const helper = emulateDocker();
         const container = helper;
