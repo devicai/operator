@@ -18,6 +18,7 @@ const label = 'operator-ownership-' + process.pid;
 const mongoName = label + '-mongo',
   redisName = label + '-redis';
 const apiKey = crypto.randomBytes(32).toString('hex');
+const applicationMode = process.env.OPERATOR_QA_SYSBOX_APPLICATION === '1';
 const base = 'http://127.0.0.1:3339/api/v1';
 const sandboxes = new Set(),
   snapshots = new Set();
@@ -64,8 +65,23 @@ async function command(id, command) {
   assert.equal(r.code, 0);
   return r.stdout;
 }
+async function verifyProfile(id) {
+  if (!applicationMode) return;
+  const checks = [
+    "grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status",
+    "grep -Eq '^CapBnd:[[:space:]]+0+$' /proc/self/status",
+    "grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status",
+    "grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status",
+    "grep -Fq 'docker-default (enforce)' /proc/self/attr/current",
+    "awk 'NR == 1 {exit !($1 == 0 && $2 > 0)}' /proc/self/uid_map",
+    'test ! -e /var/run/docker.sock',
+  ];
+  await command(id, checks.join(' && '));
+  console.log('Verified Sysbox application profile');
+}
 async function until(fn, message) {
-  for (let i = 0; i < 120; i++) {
+  // ID shifting can take longer on hosts without idmapped overlays.
+  for (let i = 0; i < (applicationMode ? 720 : 120); i++) {
     if (await fn()) return;
     await sleep(250);
   }
@@ -108,9 +124,11 @@ async function until(fn, message) {
         type: 'docker',
         docker: {
           socketPath: socket,
-          runtime: 'runc',
+          runtime: applicationMode ? 'sysbox-runc' : 'runc',
           network: 'bridge',
-          hardening: { apparmorProfile: 'unconfined' },
+          hardening: applicationMode
+            ? { sysboxApplicationMode: true }
+            : { apparmorProfile: 'unconfined' },
         },
       },
       defaults: {
@@ -163,6 +181,7 @@ async function until(fn, message) {
       ttlSeconds: 600,
       memoryMib: 256,
     });
+    await verifyProfile(source.sandboxId);
     await command(
       source.sandboxId,
       'mkdir -p /workspace; echo original > /workspace/marker',
@@ -191,6 +210,7 @@ async function until(fn, message) {
       .toArray();
     assert.equal(live.length, 1, 'one linked owner');
     const owner = live[0];
+    await verifyProfile(owner.sandboxId);
     sandboxes.add(owner.sandboxId);
     assert.equal(
       (await restore(snapshot.snapshotId)).sandboxId,
@@ -332,6 +352,7 @@ async function until(fn, message) {
       409,
     );
     const next = await restore(snapshot.snapshotId);
+    await verifyProfile(next.sandboxId);
     assert.match(
       await command(next.sandboxId, 'cat /workspace/marker'),
       /committed/,
@@ -374,6 +395,7 @@ async function until(fn, message) {
       scope: captureScope,
     });
     const rescueSession = await restore(rescue.snapshotId, false);
+    await verifyProfile(rescueSession.sandboxId);
     assert.match(
       await command(rescueSession.sandboxId, 'cat /workspace/recovery'),
       /preserved/,

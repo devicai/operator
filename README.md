@@ -5,7 +5,7 @@ Operator is Devic's open-source sandbox orchestration layer for ephemeral, secur
 Two pluggable runtime backends are supported:
 
 - **[microsandbox](https://github.com/nichochar/microsandbox)** — libkrun microVMs with their own kernel. Strongest isolation. Requires `/dev/kvm` on the host (bare metal, dedicated server, or VPS with nested virtualization).
-- **Docker** — runs each sandbox as a Docker container. No KVM required. For production use, the host should have [`sysbox-runc`](https://github.com/nestybox/sysbox) installed; the runtime falls back gracefully to plain `runc` if sysbox is unavailable.
+- **Docker** — runs each sandbox as a Docker container. No KVM required. For production use, the host should have [`sysbox-runc`](https://github.com/nestybox/sysbox) installed. Choose the Docker runtime explicitly in the worker configuration.
 
 The runtime is selected via `runtime.type` in `config.yml` and can be swapped at any time without changing application code, schemas, or API surface.
 
@@ -176,26 +176,55 @@ runtime:
 
 #### Installing `sysbox-runc` on the host
 
-`sysbox-runc` is an OCI-compatible runtime that runs containers under user namespaces with a virtualized `/proc` and `/sys`, blocking the most common container escape vectors. Once installed Docker treats it as a regular runtime; Operator requests it with `runtime.docker.runtime: sysbox-runc`.
+Use a maintained Sysbox CE package for the host OS and architecture. Check the
+[release notes and SHA-256 sums](https://github.com/nestybox/sysbox/releases/tag/v0.7.2)
+before installation. After installation, check that Docker lists `sysbox-runc`
+with `docker info`. Changing the host runtime can affect every container on the
+machine. Drain active workloads and verify their saved data first.
+
+#### Sysbox application mode
+
+On a dedicated, drained worker, set `runtime.docker.hardening.sysboxApplicationMode`
+to `true` for application workloads. This option is off by default. It requires
+`sysbox-runc`, AppArmor, Docker's default seccomp profile, `dropAllCaps`,
+`noNewPrivileges` and a positive PID limit. The setting is per container and
+leaves the host daemon configuration unchanged.
+
+Operator reserves `SYSBOX_*` environment variables, checks Docker's merged
+configuration before startup and applies the profile to the temporary helper
+used for full snapshots. The helper runs offline. An incompatible helper
+aborts the save. Legacy containers with a different profile cannot reconnect
+or restart through this worker. Finish pending saves, resolve parked disks and
+drain the hot pool before switching. Recreate the pool after switching.
+Test workloads that use nested containers, system services, privileged package
+installation or browser automation before rollout.
+
+Verify the effective process policy on each new host image. Docker configuration
+alone cannot confirm that a runtime version enforces it. With Node.js 24 and
+the `node:24`, `mongo:7` and `redis:7-alpine` images available locally, run the
+following on an isolated test worker with the default AppArmor profile.
 
 ```bash
-# Ubuntu 22.04+ / Debian 12+
-wget https://downloads.nestybox.com/sysbox/releases/v0.6.5/sysbox-ce_0.6.5-0.linux_amd64.deb
-sudo apt install ./sysbox-ce_0.6.5-0.linux_amd64.deb
-
-# Verify
-docker info | grep -i sysbox-runc
+npm run build
+OPERATOR_QA_SCOPE=full OPERATOR_QA_SYSBOX_APPLICATION=1 \
+  node test/integration/snapshot-ownership.live.cjs
 ```
 
-If `sysbox-runc` is not present on the host, set `runtime.docker.runtime: runc` instead — the rest of the hardening (cap drop, no-new-privileges, seccomp, pids limit) still applies, but kernel-level isolation drops to standard container boundaries. Do not run untrusted code with `runc` unless additional layers (network policies, AppArmor profiles, dedicated VMs) are in place.
+The test checks remapped root, empty effective and bounding capability sets,
+no new privileges, seccomp filtering, AppArmor enforcement and absence of the
+Docker socket on new and restored sandboxes. Confirm the application itself
+also works before admitting traffic. To roll back, drain the worker again,
+restore the prior configuration and recreate its pool. Existing containers
+retain the settings used to create them.
 
 #### Hardening flags
 
-All flags default to safe values when `type=docker`. Override them in `config.yml` only with reason:
+Review these settings under `runtime.docker.hardening` in `config.yml` for each host.
 
 | Flag               | Default   | Effect when enabled                                                                  |
 | ------------------ | --------- | ------------------------------------------------------------------------------------ |
-| `dropAllCaps`      | `true`    | Drops all Linux capabilities (`CAP_DROP=ALL`). Required for sysbox-runc to be safe.  |
+| `sysboxApplicationMode` | `false` | Require the per-container Sysbox application profile described above. |
+| `dropAllCaps`      | `true`    | Ask Docker to drop all Linux capabilities. Verify on the selected runtime. |
 | `noNewPrivileges`  | `true`    | Sets `--security-opt=no-new-privileges`. Stops setuid escalation inside the sandbox. |
 | `readOnlyRootfs`   | `false`   | `--read-only`. Useful for ephemeral execution; breaks `apt`, `npm install`, `pip install`. Tmpfs mounts for `/tmp` need to be added if enabled. |
 | `seccompProfile`   | `default` | Path to a seccomp profile, or `default` to use Docker's default profile.             |

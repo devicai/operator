@@ -122,6 +122,8 @@ export interface DockerRuntimeConfig {
 }
 
 export interface DockerHardeningConfig {
+  /** Require the per-container Sysbox application profile. Default false. */
+  sysboxApplicationMode?: boolean;
   /** Drop ALL Linux capabilities at container start. Default: true. */
   dropAllCaps?: boolean;
   /** Set --security-opt=no-new-privileges. Default: true. */
