@@ -307,9 +307,10 @@ describe('DockerRuntimeProvider', () => {
         async (image) => {
           const container = emulateDocker(['SYSBOX_UNKNOWN=private']);
           const provider = await buildProvider(config());
-          await expect(provider.create({ ...request, image })).rejects.toThrow(
-            'does not match the Sysbox application profile',
-          );
+          const baselineImage = image === request.image ? undefined : request.image;
+          await expect(
+            provider.create({ ...request, image, baselineImage }),
+          ).rejects.toThrow('does not match the Sysbox application profile');
           expect(container.start).not.toHaveBeenCalled();
           expect(container.remove).toHaveBeenCalledWith({ force: true, v: true });
         },
