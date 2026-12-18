@@ -1,3 +1,4 @@
+import { withCapacityWait } from '../cluster/openstack/demand';
 import { IsInt, Min } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 import {
@@ -151,10 +152,8 @@ export class SnapshotsController {
     @Body() dto: RestoreSnapshotDto,
     @Req() req: any,
   ) {
-    const { sandbox, attached } = await this.service.restore(
-      id,
-      dto,
-      req.extensionScope ?? {},
+    const { sandbox, attached } = await withCapacityWait(req, () =>
+      this.service.restore(id, dto, req.extensionScope ?? {}),
     );
     return { ...(sandbox as any).toJSON(), attachedToExisting: attached };
   }

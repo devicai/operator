@@ -1,3 +1,4 @@
+import { withCapacityWait } from '../cluster/openstack/demand';
 import { IngressService } from '../ingress/ingress.service';
 import {
   Controller,
@@ -146,7 +147,7 @@ export class SandboxesController {
   @Post()
   @ApiOperation({ summary: 'Create sandbox' })
   create(@Body() dto: CreateSandboxDto, @Req() req: any) {
-    return this.service.create(dto, req.extensionScope ?? {});
+    return withCapacityWait(req, () => this.service.create(dto, req.extensionScope ?? {}));
   }
 
   @Post('by-binding/:bindingId/command')

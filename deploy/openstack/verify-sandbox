@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# On an isolated builder, exercise a trusted, preloaded Node.js image.
+set -euo pipefail
+image=${1:?Supply the local Node.js image name or ID}
+docker_local() { docker --host=unix:///var/run/docker.sock "$@"; }
+base=$(docker_local image inspect --format '{{.Id}}' -- "$image")
+probe=
+derived=
+cleanup() {
+  if [[ -n $probe ]]; then docker_local rm -f "$probe" >/dev/null; fi
+  if [[ -n $derived ]]; then docker_local image rm --no-prune "$derived" >/dev/null; fi
+}
+trap cleanup EXIT
+flags=(--pull=never --network=none --runtime=sysbox-runc --cap-drop=ALL
+       --security-opt=no-new-privileges --security-opt=apparmor=docker-default
+       --pids-limit=512 --entrypoint=/bin/sh)
+checks=$(cat <<'CHECKS'
+set -eu
+node --version
+test ! -e /var/run/docker.sock
+test "$(ls /sys/class/net)" = lo
+grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status
+grep -Fq 'docker-default (enforce)' /proc/self/attr/current
+awk 'NR == 1 {exit !($1 == 0 && $2 > 0)}' /proc/self/uid_map
+CHECKS
+)
+probe=$(docker_local create "${flags[@]}" "$base" -ec "$checks
+test ! -e /operator-commit-probe
+echo verified >/operator-commit-probe")
+docker_local start -a "$probe"
+test "$(docker_local inspect --format '{{.State.ExitCode}}' "$probe")" = 0
+derived=$(docker_local commit "$probe")
+for launch in 1 2; do
+  docker_local run --rm "${flags[@]}" "$derived" -ec "$checks
+grep -qx verified /operator-commit-probe"
+  echo "Verified isolated launch $launch from the committed image"
+done

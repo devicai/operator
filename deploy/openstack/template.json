@@ -1,0 +1,13 @@
+{
+  "runtime": { "type": "docker", "docker": { "runtime": "sysbox-runc" } },
+  "mcp": { "enabled": false },
+  "cluster": {
+    "role": "worker",
+    "host": "controller.internal.example",
+    "ca": "/app/ca.pem",
+    "key": "/app/worker.key",
+    "cert": "/app/worker.pem",
+    "volume": "/data",
+    "restoreCache": { "maxEntries": 8, "maxMib": 4096 }
+  }
+}

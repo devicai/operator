@@ -46,7 +46,13 @@ const ownerLabel = 'operator.restore.owner';
 const baseLabel = 'operator.restore.base';
 const keyLabel = 'operator.restore.key';
 const repo = 'operator-worker-cache';
-type Entry = { id: string; key: string; base: string; bytes: number };
+type Entry = {
+  id: string;
+  key: string;
+  base: string;
+  bytes: number;
+  invalid?: boolean;
+};
 type Limits = NonNullable<WorkerConfig['restoreCache']>;
 
 // All writes run inside the worker allocation queue. The index is a hint:
@@ -61,9 +67,10 @@ export class RestoreCache {
     private limits: Limits,
   ) {}
   keys() {
-    return Array.from(this.entries.values(), (e) => e.key).slice(
-      -this.limits.maxEntries,
-    );
+    return [...this.entries.values()]
+      .filter((e) => !e.invalid)
+      .map((e) => e.key)
+      .slice(-this.limits.maxEntries);
   }
   private async inspect(id: string): Promise<Entry | undefined> {
     const img = await this.docker.getImage(id).inspect();
@@ -113,7 +120,7 @@ export class RestoreCache {
   }
   async lookup(key: string, base: string) {
     for (const e of [...this.entries.values()].reverse()) {
-      if (e.key !== key || e.base !== base) continue;
+      if (e.invalid || e.key !== key || e.base !== base) continue;
       const actual = await this.inspect(e.id).catch(() => undefined);
       this.entries.delete(e.id);
       if (actual?.id === e.id && actual.base === base && actual.key === key) {
@@ -121,6 +128,20 @@ export class RestoreCache {
         return e.id;
       }
     }
+  }
+  async invalidate(id: string) {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    // Stop advertising the image immediately. If another container is
+    // using it, keep accounting for its bytes until normal eviction.
+    entry.invalid = true;
+    if ((await this.inspect(id).catch(() => undefined))?.id !== id) return;
+    try {
+      await this.docker.getImage(id).remove({ force: false, noprune: true });
+    } catch (err) {
+      if ((err as { statusCode?: number }).statusCode !== 404) return;
+    }
+    this.entries.delete(id);
   }
   private async trim(protect?: ReadonlySet<string>) {
     let total = [...this.entries.values()].reduce((s, e) => s + e.bytes, 0);

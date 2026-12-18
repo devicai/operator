@@ -3,6 +3,7 @@ import type { ControllerConfig, WorkerConfig } from './config';
 export type Capacity = WorkerConfig['capacity'];
 export interface WorkerStatus {
   captureVersion?: number;
+  dockerRuntime?: 'sysbox-runc' | 'runc';
   cacheKeys?: string[];
   // Older workers can restore on demand but cannot stage an image alone.
   cacheSlots?: number;

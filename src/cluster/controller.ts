@@ -1,3 +1,5 @@
+import { compatibleWorker } from './openstack/profile';
+import { CapacityPending, RequestCapacity } from './openstack/demand';
 import { Logger } from '@nestjs/common';
 import { connect } from 'node:http2';
 import { createServer, Server, TLSSocket } from 'node:tls';
@@ -18,7 +20,7 @@ import {
   WorkerStatus,
   workerName,
 } from './placement';
-import { Link, Unavailable } from './wire';
+import { Link, receiveWindow, setReceiveWindow, Unavailable } from './wire';
 import { RemoteBox } from './remote-box';
 import {
   ManagedSandboxInfo,
@@ -36,6 +38,62 @@ interface Peer {
   busy: boolean;
 }
 export class ControllerRuntime implements RuntimeProvider {
+  private readonly managed = new Map<
+    string,
+    {
+      fingerprint: string;
+      draining: boolean;
+      capacity: Capacity;
+      volume?: string;
+    }
+  >();
+  requestCapacity?: RequestCapacity;
+  onPlacement?: (id: string, need: Capacity) => void;
+
+  // Managed workers have random identities. A matching SAN alone cannot join.
+  authorize(
+    id: string,
+    fingerprint: string,
+    draining: boolean,
+    capacity: Capacity,
+    volume?: string,
+  ) {
+    if (!this.c.openstack || this.c.workers.includes(id))
+      throw Error('Invalid managed worker');
+    const old = this.managed.get(id);
+    if (old && old.fingerprint !== fingerprint) this.revoke(id);
+    this.managed.set(id, { fingerprint, draining, capacity, volume });
+  }
+
+  revoke(id: string) {
+    if (this.managed.delete(id)) this.peers.get(id)?.link.session.destroy();
+  }
+
+  isElastic(name: string) {
+    return !!this.c.openstack && /^opw-os-[a-f0-9]{24}\./.test(name);
+  }
+
+  async confirmEmpty(id: string, volume: string) {
+    const fenced = () =>
+      this.managed.get(id)?.draining &&
+      ![...this.reservations.keys()].some((n) => placement(n).workerId === id);
+    if (!fenced()) return false;
+    const pin = { workerId: id, volume };
+    const p = this.peer(pin);
+    const ack = await p.link.rpc<{
+      volume: string;
+      empty: boolean;
+      incarnation: string;
+    }>('retire');
+    return (
+      fenced() &&
+      p === this.peer(pin) &&
+      ack.volume === volume &&
+      ack.incarnation === p.status?.incarnation &&
+      ack.empty === true
+    );
+  }
+
   private readonly peers = new Map<string, Peer>();
   private readonly reservations = new Map<
     string,
@@ -55,7 +113,8 @@ export class ControllerRuntime implements RuntimeProvider {
       { ...tlsOptions(this.c), requestCert: true, handshakeTimeout: 5000 },
       (sock) => this.enroll(sock),
     ));
-    server.maxConnections = this.c.workers.length + 8;
+    server.maxConnections =
+      this.c.workers.length + (this.c.openstack?.maxWorkers ?? 0) + 8;
     await new Promise<void>((ok, fail) => {
       server.once('error', fail);
       server.listen(this.c.port, this.c.listen, () => {
@@ -76,7 +135,10 @@ export class ControllerRuntime implements RuntimeProvider {
   }
   private enroll(socket: TLSSocket) {
     const cert = socket.getPeerX509Certificate();
-    const ids = this.c.workers.filter(
+    const candidates = [...this.c.workers];
+    for (const [id, m] of this.managed)
+      if (cert?.fingerprint256 === m.fingerprint) candidates.push(id);
+    const ids = candidates.filter(
       (id) =>
         cert?.checkHost(id, { subject: 'never', wildcards: false }) === id,
     );
@@ -92,8 +154,9 @@ export class ControllerRuntime implements RuntimeProvider {
     const id = ids[0];
     const session = connect('https://' + id, {
       createConnection: () => socket,
-      settings: { enablePush: false },
+      settings: { enablePush: false, initialWindowSize: receiveWindow },
     });
+    setReceiveWindow(session);
     const peer: Peer = {
       link: new Link(session),
       last: Date.now(),
@@ -118,7 +181,15 @@ export class ControllerRuntime implements RuntimeProvider {
     p.busy = true;
     try {
       const status = await p.link.rpc<WorkerStatus>('status');
+      const managed = this.managed.get(id);
       if (
+        (!managed && !this.c.workers.includes(id)) ||
+        (managed?.volume && managed.volume !== status.volume) ||
+        (managed &&
+          dimensions.some((k) => managed.capacity[k] !== status.capacity[k])) ||
+        (managed &&
+          (!Number.isSafeInteger(status.freeDiskMib) ||
+            status.freeDiskMib < 0)) ||
         status.id !== id ||
         status.pool !== this.c.pool ||
         status.platform !== this.c.platform ||
@@ -175,6 +246,8 @@ export class ControllerRuntime implements RuntimeProvider {
     const result: WorkerStatus[] = [];
     for (const [id, p] of this.peers) {
       if (!p.status || Date.now() - p.last > 10000) continue;
+      const managed = this.managed.get(id);
+      if (!managed && !this.c.workers.includes(id)) continue;
       const used = { ...p.status.used };
       for (const [name, r] of this.reservations)
         if (placement(name).workerId === id && r.deadline > Date.now())
@@ -182,7 +255,11 @@ export class ControllerRuntime implements RuntimeProvider {
       result.push({
         ...p.status,
         used,
-        draining: p.status.draining || p.status.captureVersion !== 2,
+        draining:
+          !!managed?.draining ||
+          (!!managed && !compatibleWorker(p.status)) ||
+          p.status.draining ||
+          p.status.captureVersion !== 2,
       });
     }
     return result;
@@ -236,7 +313,9 @@ export class ControllerRuntime implements RuntimeProvider {
     return name;
   }
   private pick(need: Capacity, pin?: Pin, key?: string): Pin {
-    const w = rank(this.c, this.links(), need, pin, key);
+    const workers = [...this.c.workers, ...this.managed.keys()];
+    const w = rank({ ...this.c, workers }, this.links(), need, pin, key);
+    if (!w && !pin && this.requestCapacity?.(need)) throw new CapacityPending();
     if (!w)
       throw new Unavailable(
         pin
@@ -253,6 +332,7 @@ export class ControllerRuntime implements RuntimeProvider {
       memoryMib,
     };
     const w = this.pick(need, pin, key);
+    this.onPlacement?.(w.workerId, need);
     const cacheKey = !pin && this.peer(w).status?.cacheKeys ? key : undefined;
     const name = workerName(w, id);
     this.reservations.set(name, {
@@ -347,6 +427,12 @@ export class ControllerRuntime implements RuntimeProvider {
     if (!name.endsWith('.' + id)) throw new Unavailable();
     return this.link(name).tunnel({ name, port });
   }
+  private pickStatic(need: Capacity): Pin {
+    const w = rank(this.c, this.links(), need);
+    if (!w) throw new Unavailable('No static worker available');
+    return { workerId: w.id, volume: w.volume };
+  }
+
   async storePinned(
     file: string,
     name?: string,
@@ -357,12 +443,14 @@ export class ControllerRuntime implements RuntimeProvider {
       pin ??
       (name
         ? placement(name)
-        : this.pick({
+        : this.pickStatic({
             slots: 1,
             cpus: 1,
             memoryMib: 256,
             diskMib: this.c.diskMibPerSandbox,
           }));
+    if (!this.c.workers.includes(target.workerId))
+      throw new Unavailable('Local snapshots require a static worker');
     if (name && workerName(target, name.split('.')[2]) !== name)
       throw new Unavailable('Wrong local snapshot owner');
     const data = { ...(await hashFile(file)), key: randomUUID(), pin: target };

@@ -2,6 +2,10 @@
 
 **Experimental.** The binary supports three roles. Omit `cluster` or specify `cluster.role: standalone` to keep the single-host service. Use one `control-plane` process and one or more `worker` processes for distributed Docker execution. Use a dedicated MongoDB database, Redis namespace and object prefix. Never point a standalone process at a cluster database. The startup recovery code belongs exclusively to its single writer.
 
+## Additional capacity
+
+See [OpenStack workers](openstack.md) to add temporary machines to a static cluster or start with an empty S3-backed pool. The static certificate and volume rules below continue to apply to permanent workers.
+
 ## Configuration
 
 Start with the same build and image allowlist on each machine. The examples below show the relevant entries in separate config files. Give the controller its own API and ingress credentials and TLS server certificate. Mount the worker CA, certificate and private key read-only on each host. Each worker certificate needs an exact DNS SAN matching its allowlisted ID, such as `worker-a`. The server certificate must cover the configured controller hostname. Use a private CA dedicated to Operator. Each instance only needs its own private key.
@@ -97,6 +101,16 @@ The first restore on each worker extracts a verified archive into a temporary al
 Treat each Docker daemon as trusted storage for the cached files. The cache keeps one image instead of retaining a second compressed archive. On admission it tries to evict the least recently used images first. Docker can prevent removal of in-use images. Leave additional free space for staging, active layers and concurrent restores. Lowering a limit or disabling caching does not securely erase old data. On retirement remove only the images labeled `operator.restore.owner=<worker>.<volume>` after their sandboxes have been removed.
 
 Inspect `sandbox.metadata.restoreTiming` on new distributed restores. The cache state is `built`, `hit`, `fallback` or `bypass`. Timing fields in milliseconds include create, archive acquisition, replay (including transfer), extraction within replay, image commit and final launch, where applicable. Total runs through registration and excludes service startup and preview publication. Some operations overlap. A worker restart rebuilds the index from local Docker labels. Stale hints, missing layers and failures to commit fall back to the verified archive.
+
+The worker checks the workdir setup command and verifies that the cached container is still running before reporting a successful launch. On failure it withdraws the image from placement, attempts a non-forced removal and falls back to the verified archive. An image still in use counts against the worker's cache limits. These startup checks do not replace application readiness checks.
+
+### Validate the Sysbox worker image
+
+Before enabling the cache on a new host type, exercise a full commit and restore. Verify the base executable, an application file, and a second independent restore from the same generation. Check the effective UID mapping, capabilities, no-new-privileges, seccomp and AppArmor inside a running sandbox. A successful Docker commit alone does not establish that the image can boot.
+
+The following workaround applies to static workers only. [OpenStack workers](openstack.md#required-host-profile) require ID-mapped OverlayFS and rootfs cloning enabled.
+
+On Ubuntu 22.04 with kernel 5.15, Docker 29.4, overlay2 and Sysbox 0.7.2, a test host without shiftfs or ID-mapped overlay mounts produced a derived image with zero-filled base executables. On that host, disabling Sysbox rootfs cloning restored correct commits at the cost of slower container creation. The tested Sysbox manager options were `--disable-shiftfs --disable-inner-image-preload --disable-rootfs-cloning --syscont-mode=false --honor-caps`. This profile targets ordinary application containers. Workloads that need systemd or nested Docker require separate validation. Test the runtime on a dedicated worker before changing a shared daemon.
 
 ### Prewarm portable restore images
 
