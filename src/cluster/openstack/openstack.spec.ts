@@ -27,6 +27,7 @@ const settings = openstack.parse({
 });
 const machine = {
   _id: 'os-' + randomBytes(12).toString('hex'),
+  region: 'local',
   nonce: randomUUID(),
   serverId: randomUUID(),
 };
@@ -175,8 +176,8 @@ it('does not send credentials to an unexpected catalog or wrong project', async 
   http
     .mockResolvedValueOnce(reply('foreign'))
     .mockResolvedValueOnce(reply('test', 'http://invalid'));
-  await expect(nova.connect()).rejects.toThrow(/project/);
-  await expect(nova.connect()).rejects.toThrow(/endpoint/);
+  await expect(nova.connect(machine.region)).rejects.toThrow(/project/);
+  await expect(nova.connect(machine.region)).rejects.toThrow(/endpoint/);
   expect(http).toHaveBeenCalledTimes(2);
   expect(
     http.mock.calls.every(

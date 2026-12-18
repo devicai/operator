@@ -40,7 +40,12 @@ interface Peer {
 export class ControllerRuntime implements RuntimeProvider {
   private readonly managed = new Map<
     string,
-    { fingerprint: string; draining: boolean; volume?: string }
+    {
+      fingerprint: string;
+      draining: boolean;
+      capacity: Capacity;
+      volume?: string;
+    }
   >();
   requestCapacity?: RequestCapacity;
   onPlacement?: (id: string, need: Capacity) => void;
@@ -50,13 +55,14 @@ export class ControllerRuntime implements RuntimeProvider {
     id: string,
     fingerprint: string,
     draining: boolean,
+    capacity: Capacity,
     volume?: string,
   ) {
     if (!this.c.openstack || this.c.workers.includes(id))
       throw Error('Invalid managed worker');
     const old = this.managed.get(id);
     if (old && old.fingerprint !== fingerprint) this.revoke(id);
-    this.managed.set(id, { fingerprint, draining, volume });
+    this.managed.set(id, { fingerprint, draining, capacity, volume });
   }
 
   revoke(id: string) {
@@ -180,9 +186,7 @@ export class ControllerRuntime implements RuntimeProvider {
         (!managed && !this.c.workers.includes(id)) ||
         (managed?.volume && managed.volume !== status.volume) ||
         (managed &&
-          dimensions.some(
-            (k) => this.c.openstack!.capacity[k] !== status.capacity[k],
-          )) ||
+          dimensions.some((k) => managed.capacity[k] !== status.capacity[k])) ||
         (managed &&
           (!Number.isSafeInteger(status.freeDiskMib) ||
             status.freeDiskMib < 0)) ||

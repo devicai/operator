@@ -214,6 +214,16 @@ async function run() {
     OPERATOR_OPENSTACK_ADMIN_KEY: admin,
   });
   global.fetch = cloud;
+  const multi = process.env.QA_AUTO_RETIRE === '1';
+  const local = {
+    region: 'local',
+    flavorId: 'test',
+    networkId: randomUUID(),
+    imageId: randomUUID(),
+    securityGroup: 'test',
+    hourlyEur: 0.1,
+    capacity: { slots: 2, cpus: 2, memoryMib: 1024, diskMib: 4096 },
+  };
   fs.writeFileSync(
     'config.yml',
     JSON.stringify({
@@ -249,25 +259,31 @@ async function run() {
         openstack: {
           deployment: name,
           authUrl: 'https://identity.invalid/v3',
-          region: 'local',
           projectId: 'qa',
-          flavorId: 'test',
-          networkId: randomUUID(),
-          imageId: randomUUID(),
-          securityGroup: 'test',
+          ...(multi
+            ? {
+                priorities: [
+                  {
+                    ...local,
+                    region: 'missing',
+                    imageId: randomUUID(),
+                    capacity: { ...local.capacity, slots: 1 },
+                  },
+                  local,
+                ],
+              }
+            : local),
           issuerKey: key,
           issuerCert: pem,
           enrollmentUrl:
             'https://enroll.invalid/api/v1/cluster/openstack/enroll',
           maxWorkers: 1,
           maxStartsPerHour: 6,
-          hourlyEur: 0.1,
           maxHourlyEur: 0.1,
           bootSeconds: 90,
           auto: true,
           minimumLifetimeSeconds: 1,
           cooldownSeconds: 30,
-          capacity: { slots: 2, cpus: 2, memoryMib: 1024, diskMib: 4096 },
         },
       },
     }),
@@ -341,6 +357,8 @@ async function run() {
     'PASS API authorization, oversize refusal, burst and lost Nova response',
   );
   const serverId = [...servers.keys()][0];
+  assert.equal((await current()).priority, multi ? 2 : 1);
+  assert.deepEqual((await current()).capacity, local.capacity);
   const { publicKey, privateKey } = generateKeyPairSync('ec', {
     namedCurve: 'prime256v1',
   });

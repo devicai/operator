@@ -85,12 +85,34 @@ With `auto: false` only an explicit administrative request creates a machine. Ea
 
 Manual machines remain until drained. An HTTP 202 response acknowledges the operation. Inspect its state, including `rejected` for a definitive provider rejection. A lost Nova response leaves a `requested` record, counted against limits. Reconciliation looks for a unique server with the recorded name, deployment, worker and random nonce. A permanently ambiguous operation requires checking the project and the durable record with the controller fenced. Never retry under a new ID while the first outcome is unknown.
 
+## Order regions and machine types
+
+Copy [control-plane.example.yml](../deploy/openstack/control-plane.example.yml) to the controller's `config.yml` or copy its `cluster.openstack` block into an existing controller configuration. Set the environment variables for the project, credentials, networks, images, API, database, Redis, S3 and private endpoints. Keep `auto: false` for manual provisioning. Set `auto: true` to allow billable demand-driven launches.
+
+The first eligible entry in `cluster.openstack.priorities` wins. Moving an entry changes the order for new launches after a controller restart. Price only affects eligibility. The example tries D2-8 in GRA11, SBG5 and RBX-A, then C3-4 and C3-8 in GRA11. Remove any region without a prepared image, connectivity or permission to process the workload. Check regional availability and rates before use.
+
+- Use 1–100 distinct combinations of `region` and `flavorId`. Each entry includes its own image UUID, network UUID, security group, usable capacity and hourly rate. The optional `flavorName` is a display label. Nova receives `flavorId`. Check the image's minimum disk requirement against each flavor.
+- The previous single-machine YAML still works. Use either the flat machine fields or the list. Drain active workers created by a pre-priorities controller before switching to a list. They lack a stored machine profile. New records keep their chosen region, image, capacity and rate even across configuration changes. A changed list stops pending retries of the previous policy.
+- Existing sessions, static pins and ready workers retain normal placement precedence. For a new VM, Operator skips options that cannot fit the demand or remaining budget, or whose region has no public compute endpoint in the authenticated catalog. Skips consume no starts. The controller reserves budget for the remaining minimum at the cheapest configured rate.
+- Each Nova create attempt counts toward the deployment's rolling `maxStartsPerHour`, including rejected and failed builds. Leave enough starts to reach the last choice. `maxWorkers` and `maxHourlyEur` apply across all regions. Time spent booting and waiting for removal counts in the estimate.
+
+### When a launch fails
+
+| Outcome | Controller action |
+| --- | --- |
+| Nova rejects creation with HTTP 400, 404, 409 or 422 | Try the next eligible entry at reconciliation. |
+| Verified Nova server reaches `ERROR` before enrollment | Check ownership, request deletion and wait for confirmed absence before retrying. |
+| Timeout or lost POST response, invalid response or provider 5xx | Hold the reservation and look for the matching server in its original region. No second POST while the outcome is uncertain. |
+| HTTP 401, 403, 413 or 429, failed host checks, unexpected image or boot deadline exceeded | Stop this launch. Clean up verified unadmitted VMs. Check configuration and limits before requesting another launch. |
+
+Poll `GET /cluster/openstack` with both administrative headers. During `retrying`, the worker keeps its ID and idempotency key. Each attempt gets a new nonce and one-use enrollment ticket. The controller rechecks limits and outstanding demand before proceeding. The response includes the ordered `priorities`, each worker's one-based `priority`, region, flavor, capacity, `previousAttempts` and any `fallbackStopped` reason. Top-level `region` and `hourlyEurPerFullSlot` refer to the first configured option for compatibility. Use the per-worker fields for actual selections. Allow for several sequential builds when setting client and wake-up deadlines.
+
 ## Automatic mode
 
 Set `auto: true` to respond to demand. `minWorkers` counts ready managed workers including manual ones. Use `workers: []` to run entirely from the OpenStack pool with S3. Keep permanent workers for local snapshots and proactive prewarming.
 
-- A fresh create or portable restore first tries normal placement. Existing owners, static volume pins, admission errors and requests too large for the flavor do not request new machines. The global memory limit still applies.
-- Eligible misses coalesce. Operator starts one automatic host at a time and waits at least 15 seconds between automatic attempts. Additional pressure is checked again after enrollment. Allowlist entries, heartbeat capacity, disk space and reservations still decide placement.
+- A fresh create or portable restore first tries normal placement. Existing owners, static volume pins, admission errors and requests too large for every eligible flavor do not request new machines. The global memory limit still applies.
+- Eligible misses coalesce. Operator starts one automatic host at a time and waits at least 15 seconds between new automatic launch requests. Retries within a request run on subsequent reconciliation ticks. Additional pressure is checked again after enrollment. Allowlist entries, heartbeat capacity, disk space and reservations still decide placement.
 - Set `Prefer: wait=60` on sandbox creation or snapshot restore to wait for capacity. Up to 128 HTTP requests may wait in this process for up to 600 seconds. Set client and proxy deadlines to include both admission and actual startup. Without a wait, or on timeout, handle `503 WORKER_CAPACITY_PENDING` with `Retry-After: 5`. The request creates no sandbox before admission. The wait is transient. A control-plane restart requires a client retry.
 - A dormant URL keeps its Redis wake-up claim and retries automatically. The default claim and waiting-page timeouts include the boot budget. Review any explicit overrides. A public URL with auto-restart can drive billable demand. Prefer signed ingress and enforce rate limits.
 - A worker key is generated locally. Cloud-init receives a short-lived random ticket, worker ID and HTTPS endpoint. The control plane checks the server UUID and metadata against Nova, consumes the ticket and binds the certificate fingerprint. A valid mTLS heartbeat is required before placement. Worker certificates last 30 days. Drain and replace long-lived machines before expiry. There is no automatic certificate renewal.
@@ -99,7 +121,7 @@ Set `auto: true` to respond to demand. `minWorkers` counts ready managed workers
 - During boot, the controller checks Nova for asynchronous build failures. A verified `ERROR` before enrollment triggers cleanup with reason `Nova build failed`. A missing server or an API error alone cannot trigger early cleanup. The failed attempt still counts toward `maxStartsPerHour`.
 - A host that missed the boot deadline before admission can be removed without a worker acknowledgment. Every deletion requires matching Nova identity and metadata. The host counts against limits until Nova confirms absence. Automatic scale-in applies only to automatically created workers. Drain manually before disabling the pool, changing profile or replacing the controller database.
 
-The configured EUR rates are estimates. Status meters elapsed time from request through confirmed removal, including boot and cooldown. `hourlyEurPerFullSlot` divides the configured hourly rate by slots at full occupancy. Include any fixed IP and storage costs in the configured rate. Billing granularity, data transfer, provider discounts and S3 requests are outside these estimates. This version creates ordinary Nova servers through a single configured flavor and region. It does not bid for spot capacity or handle provider eviction notifications.
+The configured EUR rates are estimates. Status meters elapsed time from request through confirmed removal, including boot and cooldown. `hourlyEurPerFullSlot` divides the configured hourly rate by slots at full occupancy. Include any fixed IP and storage costs in the configured rate. Billing granularity, data transfer, provider discounts and S3 requests are outside these estimates. This version creates ordinary Nova servers using the configured regional priorities. It does not bid for spot capacity or handle provider eviction notifications.
 
 ## Verify locally
 
@@ -108,8 +130,9 @@ Build with Node 24 and run the following on an isolated Docker host with Python 
 ```sh
 yarn build
 python3 -B test/integration/cluster/test_openstack_profile.py
+node --test test/integration/cluster/openstack-priorities.cjs
 node test/integration/cluster/openstack.cjs
 QA_AUTO_RETIRE=1 node test/integration/cluster/openstack.cjs
 ```
 
-The tests use the real API, TLS worker, Docker sandbox, Redis and MongoDB. They emulate Keystone, Nova, S3 and the host probes. The local test worker checks that Operator requested Sysbox and runs containers with local `runc`. The two runs exercise manual and automatic retirement separately. Before production, verify the prepared image, actual Sysbox behavior, project permissions, network rules, cloud-init, a portable restore and billed deletion on a single isolated host.
+The tests use the real API, TLS worker, Docker sandbox, Redis and MongoDB. They emulate Keystone, Nova, S3 and the host probes. The local test worker checks that Operator requested Sysbox and runs containers with local `runc`. The priority tests use a temporary MongoDB to check regional routing, deletion barriers, controller restarts, ambiguity and limits. The Docker runs exercise the flat configuration with manual retirement and the priority list with automatic retirement. Before production, verify the prepared image, actual Sysbox behavior, project permissions, network rules, cloud-init, a portable restore and billed deletion on a single isolated host.

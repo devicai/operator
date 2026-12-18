@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { OpenStackSettings } from './settings';
+import type { LaunchTarget, OpenStackSettings } from './settings';
 
 const uuid = z.string().uuid();
 const server = z.object({
@@ -32,6 +32,7 @@ export interface Machine {
   _id: string;
   nonce: string;
   serverId?: string;
+  region: string;
 }
 
 // Never include provider response bodies, user data or headers in errors.
@@ -74,14 +75,20 @@ export function identity(env: NodeJS.ProcessEnv, projectId: string) {
   };
 }
 
+export class MissingRegion extends Error {}
+
 export class Nova {
-  private session?: { url: string; key: string; expires: number };
+  private session?: {
+    endpoints: z.infer<typeof token>['catalog'][number]['endpoints'];
+    key: string;
+    expires: number;
+  };
   constructor(
     private readonly c: OpenStackSettings,
     private readonly auth: ReturnType<typeof identity>,
   ) {}
 
-  async connect() {
+  private async authenticate() {
     if (this.session && this.session.expires > Date.now() + 60000)
       return this.session;
     const r = await fetch(this.c.authUrl.replace(/\/$/, '') + '/auth/tokens', {
@@ -96,10 +103,24 @@ export class Nova {
     const key = r.headers.get('x-subject-token');
     const endpoints = t.catalog
       .filter((s) => s.type === 'compute')
-      .flatMap((s) => s.endpoints)
-      .filter((e) => e.interface === 'public' && e.region === this.c.region);
-    if (t.project.id !== this.c.projectId || !key || endpoints.length !== 1)
+      .flatMap((s) => s.endpoints);
+    if (t.project.id !== this.c.projectId || !key)
       throw Error('Unexpected OpenStack project or catalog');
+    return (this.session = {
+      endpoints,
+      key,
+      expires: Date.parse(t.expires_at),
+    });
+  }
+
+  async connect(region: string) {
+    const session = await this.authenticate();
+    const endpoints = session.endpoints.filter(
+      (e) => e.interface === 'public' && e.region === region,
+    );
+    if (!endpoints.length)
+      throw new MissingRegion('Missing regional compute endpoint');
+    if (endpoints.length !== 1) throw Error('Ambiguous compute endpoint');
     const u = new URL(endpoints[0].url);
     if (
       u.protocol !== 'https:' ||
@@ -109,15 +130,16 @@ export class Nova {
       u.hash
     )
       throw Error('Invalid compute endpoint');
-    return (this.session = {
-      url: u.href.replace(/\/$/, ''),
-      key,
-      expires: Date.parse(t.expires_at),
-    });
+    return { url: u.href.replace(/\/$/, ''), key: session.key };
   }
 
-  private async request(path: string, method = 'GET', body?: unknown) {
-    const { url, key } = await this.connect();
+  private async request(
+    region: string,
+    path: string,
+    method = 'GET',
+    body?: unknown,
+  ) {
+    const { url, key } = await this.connect(region);
     const r = await fetch(url + path, {
       method,
       redirect: 'error',
@@ -158,7 +180,8 @@ export class Nova {
     return s;
   }
 
-  async create(m: Machine, secret: string) {
+  async create(m: Machine, secret: string, option: LaunchTarget) {
+    if (m.region !== option.region) throw Error('Unexpected launch region');
     // The image contains the bootstrap program and trusts the enrollment endpoint.
     const path = '/run/operator-enroll.json';
     const userData =
@@ -177,13 +200,13 @@ export class Nova {
         ],
         runcmd: [['/usr/local/sbin/operator-enroll', path]],
       });
-    const data = await this.request('/servers', 'POST', {
+    const data = await this.request(option.region, '/servers', 'POST', {
       server: {
         name: m._id,
-        imageRef: this.c.imageId,
-        flavorRef: this.c.flavorId,
-        networks: [{ uuid: this.c.networkId }],
-        security_groups: [{ name: this.c.securityGroup }],
+        imageRef: option.imageId,
+        flavorRef: option.flavorId,
+        networks: [{ uuid: option.networkId }],
+        security_groups: [{ name: option.securityGroup }],
         metadata: this.tags(m),
         user_data: Buffer.from(userData).toString('base64'),
       },
@@ -194,6 +217,7 @@ export class Nova {
   // A timed-out POST may have succeeded. Never retry it or adopt by name alone.
   async find(m: Machine) {
     const result = await this.request(
+      m.region,
       '/servers/detail?name=' + encodeURIComponent('^' + m._id + '$'),
     );
     const matches = z
@@ -205,7 +229,10 @@ export class Nova {
   }
 
   async get(m: Machine) {
-    const result = await this.request('/servers/' + uuid.parse(m.serverId));
+    const result = await this.request(
+      m.region,
+      '/servers/' + uuid.parse(m.serverId),
+    );
     return result === null
       ? null
       : this.verify(m, server.parse(result?.server));
@@ -213,7 +240,7 @@ export class Nova {
 
   async destroy(m: Machine) {
     if (!(await this.get(m))) return 'absent';
-    await this.request('/servers/' + m.serverId, 'DELETE');
+    await this.request(m.region, '/servers/' + m.serverId, 'DELETE');
     return 'deleting';
   }
 }

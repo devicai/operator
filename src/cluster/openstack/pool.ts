@@ -11,15 +11,27 @@ import type { mongo } from 'mongoose';
 import type { ControllerRuntime } from '../controller';
 import { Capacity, dimensions, fits } from '../placement';
 import { digest, issue } from './enrollment';
-import { Nova, ProviderError } from './nova';
+import { Nova, MissingRegion, ProviderError } from './nova';
 import {
   compatibleWorker,
   failureReason,
   hostProfile,
   HostProfile,
 } from './profile';
-import type { OpenStackSettings } from './settings';
+import { targets, type LaunchTarget, type OpenStackSettings } from './settings';
 
+type Outcome = 'removed' | 'rejected';
+interface Attempt {
+  priority: number;
+  region: string;
+  flavorId: string;
+  serverId?: string;
+  created: number;
+  ended: number;
+  rate: number;
+  state: Outcome;
+  reason: string;
+}
 type State =
   | 'requested'
   | 'booting'
@@ -27,8 +39,8 @@ type State =
   | 'ready'
   | 'draining'
   | 'deleting'
-  | 'removed'
-  | 'rejected';
+  | 'retrying'
+  | Outcome;
 interface Host {
   _id: string;
   deployment: string;
@@ -36,6 +48,14 @@ interface Host {
   region: string;
   nonce: string;
   request: string;
+  target?: LaunchTarget;
+  priority?: number;
+  policy?: string;
+  need?: Capacity;
+  history?: Attempt[];
+  outcome?: Outcome;
+  failedBuild?: boolean;
+  fallbackStopped?: string;
   automatic: boolean;
   state: State;
   created: number;
@@ -50,9 +70,18 @@ interface Host {
   reason?: string;
 }
 type Change = Partial<Omit<Host, '_id'>>;
+type Intent = Pick<Host, 'request' | 'automatic' | 'need'>;
 const live = { state: { $nin: ['removed', 'rejected'] as State[] } };
 const starting = (h: Host) =>
-  ['requested', 'booting', 'joining'].includes(h.state);
+  ['requested', 'booting', 'joining', 'retrying'].includes(h.state);
+const currentRate = (h: Host) => (h.state === 'retrying' ? 0 : h.rate);
+const supports = (option: LaunchTarget, need: Capacity) =>
+  dimensions.every(
+    (k) =>
+      Number.isSafeInteger(need[k]) &&
+      need[k] > 0 &&
+      need[k] <= option.capacity[k],
+  );
 const money = (eur: number) => Number(eur.toFixed(6));
 const HOUR = 3600000;
 
@@ -64,6 +93,8 @@ export class OpenStackPool {
   private readonly idle = new Map<string, number>();
   private readonly blocked = new Map<string, string>();
   private readonly requests = new Map<string, Capacity>();
+  private readonly options: LaunchTarget[];
+  private readonly policy: string;
   private serial = Promise.resolve();
   private timer?: NodeJS.Timeout;
   private running = false;
@@ -77,6 +108,8 @@ export class OpenStackPool {
     private readonly runtime: ControllerRuntime,
     private readonly nova: Nova,
   ) {
+    this.options = targets(c);
+    this.policy = digest(JSON.stringify(this.options));
     this.hosts = db.collection<Host>('operator_openstack_workers', {
       writeConcern: { w: 'majority' },
     });
@@ -100,6 +133,7 @@ export class OpenStackPool {
         h._id,
         h.fingerprint,
         h.state !== 'ready' || !hostProfile.safeParse(h.profile).success,
+        this.option(h).capacity,
         h.volume,
       );
     else this.runtime.revoke(h._id);
@@ -124,11 +158,9 @@ export class OpenStackPool {
       };
       this.runtime.requestCapacity = (need) => {
         if (
-          !dimensions.every(
-            (k) =>
-              Number.isSafeInteger(need[k]) &&
-              need[k] > 0 &&
-              need[k] <= this.c.capacity[k],
+          !this.options.some(
+            (o) =>
+              o.hourlyEur <= this.c.maxHourlyEur + 1e-10 && supports(o, need),
           )
         )
           return false;
@@ -171,7 +203,7 @@ export class OpenStackPool {
       rows.some(
         (h) =>
           h.project !== this.c.projectId ||
-          h.region !== this.c.region ||
+          h.region !== this.option(h).region ||
           h.deployment !== this.c.deployment,
       )
     )
@@ -195,59 +227,181 @@ export class OpenStackPool {
     return updated;
   }
 
-  private async launch(request: string, automatic: boolean) {
-    const { deployment, region, hourlyEur: rate, projectId: project } = this.c;
-    const existing = await this.hosts.findOne({ deployment, request });
-    if (existing) return existing;
-    const rows = await this.active();
-    if (
-      rows.length >= this.c.maxWorkers ||
-      rows.reduce((v, h) => v + h.rate, rate) > this.c.maxHourlyEur + 1e-10
-    )
-      throw new ConflictException(
-        'OpenStack pool or hourly spend limit reached',
+  private option(h: Host): LaunchTarget {
+    if (h.target) return h.target;
+    // Records created by the original, single-region implementation.
+    if (this.options.length !== 1 || h.region !== this.options[0].region)
+      throw Error(
+        'Drain legacy workers before changing their OpenStack region or adding priorities',
       );
-    const starts = await this.hosts.countDocuments({
-      deployment,
-      created: { $gt: Date.now() - HOUR },
+    return this.options[0];
+  }
+
+  private async launch(request: string, automatic: boolean, need?: Capacity) {
+    const existing = await this.hosts.findOne({
+      deployment: this.c.deployment,
+      request,
     });
-    if (starts >= this.c.maxStartsPerHour)
-      throw new ConflictException('Hourly launch limit reached');
-    // Authenticate before reserving an operation. Once sent, a failed POST
-    // may still result in a billable instance.
-    await this.nova.connect();
+    if (existing) return existing;
+    return this.attempt({ request, automatic, need });
+  }
+
+  // Count every POST in the rolling window, including failed attempts for the
+  // same logical worker. The current creation time is always the most recent.
+  private async starts() {
+    const cutoff = Date.now() - HOUR;
+    const rows = await this.hosts
+      .find(
+        { deployment: this.c.deployment, created: { $gt: cutoff } },
+        { projection: { 'history.created': 1 } },
+      )
+      .limit(this.c.maxStartsPerHour)
+      .toArray();
+    return rows.reduce(
+      (n, h) =>
+        n + 1 + (h.history?.filter((a) => a.created > cutoff).length ?? 0),
+      0,
+    );
+  }
+
+  private async attempt(intent: Intent | Host): Promise<Host> {
+    const previous = '_id' in intent ? intent : undefined;
+    const { request, automatic, need } = intent;
+    const rows = (await this.active()).filter(
+      (row) => row._id !== previous?._id,
+    );
+    const stop = (message: string) => {
+      if (!previous) throw new ConflictException(message);
+      return this.change(previous, {
+        state: previous.outcome!,
+        fallbackStopped: message,
+      });
+    };
+    if (previous && previous.policy !== this.policy)
+      return stop('OpenStack priorities changed');
+    if (previous && automatic) {
+      if (!this.c.auto) return stop('Automatic scaling disabled');
+      if (!need && !this.c.minWorkers) return stop('Minimum workers disabled');
+      if (need && this.runtime.prewarmInventory().some((w) => fits(w, need)))
+        return stop('Capacity already available');
+    }
+    if (rows.length >= this.c.maxWorkers)
+      return stop('OpenStack pool or hourly spend limit reached');
+    if ((await this.starts()) >= this.c.maxStartsPerHour)
+      return stop('Hourly launch limit reached');
+
+    const reserved = rows.reduce((sum, h) => sum + currentRate(h), 0);
+    // Keep room for the rest of the configured minimum.
+    const pending = Math.max(0, this.c.minWorkers - rows.length - 1);
+    const cheapest = Math.min(...this.options.map((o) => o.hourlyEur));
+    const remaining = this.c.maxHourlyEur - reserved - pending * cheapest;
+    let missing = false;
+    for (let i = previous?.priority ?? 0; i < this.options.length; i++) {
+      const option = this.options[i];
+      if (
+        (need && !supports(option, need)) ||
+        option.hourlyEur > remaining + 1e-10
+      )
+        continue;
+      // Resolve the region before persisting a billable attempt. No POST was
+      // sent if Keystone has no public compute endpoint for this region.
+      try {
+        await this.nova.connect(option.region);
+      } catch (e) {
+        if (!(e instanceof MissingRegion)) throw e;
+        missing = true;
+        continue;
+      }
+      return this.submit({ request, automatic, need }, option, i + 1, previous);
+    }
+    if (missing && !previous)
+      throw new ServiceUnavailableException(
+        'Missing regional compute endpoint',
+      );
+    return stop(
+      previous
+        ? 'No further eligible priority'
+        : 'OpenStack pool or hourly spend limit reached',
+    );
+  }
+
+  private async submit(
+    intent: Intent,
+    option: LaunchTarget,
+    priority: number,
+    previous?: Host,
+  ): Promise<Host> {
     const secret = randomBytes(32).toString('hex');
     const h: Host = {
-      _id: 'os-' + randomBytes(12).toString('hex'),
-      deployment,
-      project,
-      region,
-      nonce: randomUUID(),
-      request,
-      rate,
+      ...intent,
+      _id: previous?._id ?? 'os-' + randomBytes(12).toString('hex'),
+      deployment: this.c.deployment,
+      project: this.c.projectId,
+      region: option.region,
+      target: option,
+      priority,
+      policy: this.policy,
+      rate: option.hourlyEur,
       created: Date.now(),
-      automatic,
+      nonce: randomUUID(),
       state: 'requested',
       ticket: digest(secret),
     };
-    await this.hosts.insertOne(h);
+    if (previous) {
+      h.history = [
+        ...(previous.history ?? []),
+        {
+          priority: previous.priority!,
+          region: previous.region,
+          flavorId: this.option(previous).flavorId,
+          serverId: previous.serverId,
+          created: previous.created,
+          ended: previous.ended!,
+          rate: previous.rate,
+          state: previous.outcome!,
+          reason: previous.reason!,
+        },
+      ];
+      // Preserve idempotency and the public worker ID. Atomically replace all
+      // bootstrap material and discard the old server ID before calling Nova.
+      const result = await this.hosts.replaceOne(
+        { _id: previous._id, state: 'retrying', nonce: previous.nonce },
+        h,
+      );
+      if (!result.matchedCount)
+        throw new ConflictException('Worker state changed');
+    } else await this.hosts.insertOne(h);
+
     let serverId: string;
     try {
-      serverId = await this.nova.create(h, secret);
+      serverId = await this.nova.create(h, secret, option);
     } catch (e) {
       if (
         e instanceof ProviderError &&
         [400, 401, 403, 404, 409, 413, 422, 429].includes(e.status)
-      )
-        return this.change(h, {
-          state: 'rejected',
-          ended: Date.now(),
-          reason: e.message,
-        });
+      ) {
+        const regional = [400, 404, 409, 422].includes(e.status);
+        return this.complete(h, 'rejected', e.message, regional);
+      }
+      // A timeout, broken response or HTTP 5xx can hide a successful POST.
       this.blocked.set(h._id, 'Awaiting confirmation from Nova');
       return h;
     }
     return this.change(h, { serverId, state: 'booting' });
+  }
+
+  private complete(h: Host, outcome: Outcome, reason: string, retry: boolean) {
+    const next =
+      retry &&
+      h.priority &&
+      h.priority < this.options.length &&
+      h.policy === this.policy;
+    return this.change(h, {
+      state: next ? 'retrying' : outcome,
+      outcome,
+      reason,
+      ended: Date.now(),
+    });
   }
 
   create(key: string) {
@@ -304,7 +458,7 @@ export class OpenStackPool {
         image &&
         typeof image === 'object' &&
         'id' in image &&
-        image.id === this.c.imageId;
+        image.id === this.option(h).imageId;
       if (!profile.success || !expectedImage) {
         const reason = expectedImage
           ? failureReason(report)
@@ -322,7 +476,7 @@ export class OpenStackPool {
       });
       return {
         certificate,
-        capacity: this.c.capacity,
+        capacity: this.option(h).capacity,
         pool: this.runtime.c.pool,
         port: this.runtime.c.port,
       };
@@ -384,6 +538,10 @@ export class OpenStackPool {
     const id = h._id;
     this.blocked.delete(id);
     this.authorize(h);
+    if (h.state === 'retrying') {
+      await this.attempt(h);
+      return;
+    }
     if (h.state === 'requested') {
       const match = await this.nova.find(h);
       if (!match) {
@@ -431,6 +589,7 @@ export class OpenStackPool {
       h = await this.change(h, {
         state: 'deleting',
         reason: overdue ? 'Boot timed out' : 'Nova build failed',
+        failedBuild: !overdue,
       });
     }
     if (h.state === 'ready') {
@@ -493,7 +652,12 @@ export class OpenStackPool {
     }
     if (h.state === 'deleting') {
       if ((await this.nova.destroy(h)) === 'absent')
-        await this.change(h, { state: 'removed', ended: Date.now() });
+        await this.complete(
+          h,
+          'removed',
+          h.reason ?? 'Removed',
+          !!h.failedBuild && !h.joined,
+        );
     }
   }
 
@@ -532,19 +696,22 @@ export class OpenStackPool {
       const active = await this.active();
       const needs = [...this.requests.values()];
       this.requests.clear();
-      if (active.some(starting)) return;
+      if (
+        active.some((h) => starting(h) || (h.state === 'deleting' && !h.joined))
+      )
+        return;
       const workers = this.runtime.prewarmInventory();
+      const need = needs.find((n) => !workers.some((w) => fits(w, n)));
       const deficit =
         active.filter(
           (h) =>
             h.state === 'ready' &&
             workers.some((w) => w.id === h._id && !w.draining),
         ).length < this.c.minWorkers;
-      if (!deficit && !needs.some((n) => !workers.some((w) => fits(w, n))))
-        return;
+      if (!deficit && !need) return;
       this.nextStart = Date.now() + 15000;
       try {
-        const h = await this.launch(randomUUID(), true);
+        const h = await this.launch(randomUUID(), true, need);
         this.error = h.state === 'rejected' ? h.reason : undefined;
       } catch (e) {
         this.error =
@@ -555,23 +722,49 @@ export class OpenStackPool {
     });
   }
   private view(h: Host) {
+    const history = h.history ?? [];
+    const previousCost = history.reduce(
+      (sum, a) =>
+        sum +
+        (a.state === 'rejected' ? 0 : ((a.ended - a.created) / HOUR) * a.rate),
+      0,
+    );
     const elapsed =
-      h.state === 'rejected'
+      h.outcome === 'rejected' || h.state === 'rejected'
         ? 0
         : Math.max(0, (h.ended ?? Date.now()) - h.created);
     return {
       id: h._id,
+      region: h.region,
+      flavorId: h.target?.flavorId,
+      flavorName: h.target?.flavorName,
+      capacity: h.target?.capacity,
+      priority: h.priority,
+      fallbackStopped: h.fallbackStopped,
+      previousAttempts: history.map((a) => ({
+        priority: a.priority,
+        region: a.region,
+        flavorId: a.flavorId,
+        serverId: a.serverId,
+        state: a.state,
+        reason: a.reason,
+        createdAt: new Date(a.created),
+        endedAt: new Date(a.ended),
+        hourlyEur: a.rate,
+      })),
       serverId: h.serverId,
       state: h.state,
       automatic: h.automatic,
-      createdAt: new Date(h.created),
+      createdAt: new Date(history[0]?.created ?? h.created),
+      attemptStartedAt: new Date(h.created),
       joinedAt: h.joined ? new Date(h.joined) : undefined,
-      removedAt: h.ended ? new Date(h.ended) : undefined,
+      removedAt:
+        h.ended && h.state !== 'retrying' ? new Date(h.ended) : undefined,
       profile: h.profile,
       reason: h.reason,
       blocked: this.blocked.get(h._id),
       hourlyEur: h.rate,
-      estimatedEur: money((elapsed / HOUR) * h.rate),
+      estimatedEur: money(previousCost + (elapsed / HOUR) * h.rate),
     };
   }
   async status() {
@@ -587,14 +780,25 @@ export class OpenStackPool {
     const workers = this.runtime.workers();
     return {
       deployment: this.c.deployment,
-      region: this.c.region,
+      region: this.options[0].region,
+      priorities: this.options.map((o, i) => ({
+        priority: i + 1,
+        region: o.region,
+        flavorId: o.flavorId,
+        flavorName: o.flavorName,
+        capacity: o.capacity,
+        hourlyEur: o.hourlyEur,
+        hourlyEurPerFullSlot: money(o.hourlyEur / o.capacity.slots),
+      })),
       auto: this.c.auto,
       maxWorkers: this.c.maxWorkers,
       minWorkers: this.c.minWorkers,
       maxHourlyEur: this.c.maxHourlyEur,
       maxStartsPerHour: this.c.maxStartsPerHour,
-      hourlyEurPerFullSlot: money(this.c.hourlyEur / this.c.capacity.slots),
-      hourlyEur: money(active.reduce((sum, h) => sum + h.rate, 0)),
+      hourlyEurPerFullSlot: money(
+        this.options[0].hourlyEur / this.options[0].capacity.slots,
+      ),
+      hourlyEur: money(active.reduce((sum, h) => sum + currentRate(h), 0)),
       lastError: this.error,
       workers: [...active, ...recent].map((h) => ({
         ...this.view(h),

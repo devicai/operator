@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { capacity, openstack } from './openstack/settings';
+import { capacity, openstack, targets } from './openstack/settings';
 import type { ModuleConfig } from '../config/config.types';
 
 const file = z.string().refine(isAbsolute);
@@ -120,7 +120,12 @@ export function validateCluster(config: ModuleConfig) {
     if (!c.workers.length && !c.openstack)
       throw Error('A static cluster needs at least one worker');
     if (c.openstack) {
-      if (!s?.s3?.enabled || c.diskMibPerSandbox > c.openstack.capacity.diskMib)
+      if (
+        !s?.s3?.enabled ||
+        targets(c.openstack).some(
+          (t) => c.diskMibPerSandbox > t.capacity.diskMib,
+        )
+      )
         throw Error(
           'OpenStack workers require S3 and sufficient disk capacity',
         );
