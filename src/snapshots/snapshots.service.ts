@@ -56,6 +56,7 @@ import {
   buildExcludeMatcher,
   DOCKER_NETWORK_FILES,
   cleanupPrefixes,
+  archiveFileList,
   partitionChanges,
   isSafeDeletePath,
   sh,
@@ -2143,7 +2144,7 @@ export class SnapshotsService implements OnModuleInit {
   ): string {
     return [
       `if tar --version 2>/dev/null | grep -qi 'GNU tar'; then`,
-      `  ( tar --no-recursion -T ${sh(listPath)} ${outputArgs} ; echo $? > ${sh(rcPath)} )`,
+      `  ( tar --no-recursion --verbatim-files-from -T ${sh(listPath)} ${outputArgs} ; echo $? > ${sh(rcPath)} )`,
       `else`,
       `  while IFS= read -r p; do if [ -d "/$p" ] && [ ! -L "/$p" ]; then :; else printf '%s\\n' "$p"; fi; done < ${sh(listPath)} > ${sh(filesPath)}`,
       `  ( tar -T ${sh(filesPath)} ${outputArgs} ; echo $? > ${sh(rcPath)} )`,
@@ -2198,10 +2199,7 @@ export class SnapshotsService implements OnModuleInit {
       safeDeletes.push(`${workdir}/${sentinelRel}`);
     }
 
-    await sandbox.writeFile(
-      listPath,
-      Buffer.from(present.join('\n') + '\n', 'utf-8'),
-    );
+    await sandbox.writeFile(listPath, archiveFileList(present));
 
     const cleanupCmd = `rm -f ${sh(listPath)} ${sh(filesPath)} ${sh(rcPath)}`;
 

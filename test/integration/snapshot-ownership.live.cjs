@@ -21,6 +21,7 @@ const apiKey = crypto.randomBytes(32).toString('hex');
 const base = 'http://127.0.0.1:3339/api/v1';
 const sandboxes = new Set(),
   snapshots = new Set();
+const testImage = process.env.OPERATOR_QA_IMAGE || 'node:24';
 const captureScope =
   process.env.OPERATOR_QA_SCOPE === 'full' ? 'full' : 'workdir';
 let app, conn, redis, registry;
@@ -114,7 +115,7 @@ async function until(fn, message) {
         },
       },
       defaults: {
-        defaultImage: 'node:24',
+        defaultImage: testImage,
         defaultCpus: 1,
         defaultMemoryMib: 256,
         defaultTtlSeconds: 600,
@@ -159,7 +160,7 @@ async function until(fn, message) {
       }
     }, 'app failed to start');
     const source = await req('POST', '/sandboxes', {
-      image: 'node:24',
+      image: testImage,
       ttlSeconds: 600,
       memoryMib: 256,
     });
@@ -317,8 +318,38 @@ async function until(fn, message) {
       ).status,
       409,
     );
+    // On Linux these two different POSIX names both render as "bad�".
+    // A restore from the Docker cache alone would mask a failed archive.
+    if (captureScope === 'full') {
+      await command(
+        owner.sandboxId,
+        "node -e 'for (const n of [254,255]) require(\"fs\").writeFileSync(Buffer.concat([Buffer.from(\"/workspace/bad\"), Buffer.from([n])]),String(n))'",
+      );
+    }
     await command(owner.sandboxId, 'echo committed > /workspace/marker');
     await req('POST', `/sandboxes/${owner.sandboxId}/stop`, { save: true });
+    if (captureScope === 'full') {
+      let committed;
+      await until(async () => {
+        committed = await conn.db.collection('snapshots').findOne({
+          snapshotId: snapshot.snapshotId,
+          lastSaveMethod: 'commit',
+          $expr: { $eq: ['$persistVersion', '$tarballVersion'] },
+        });
+        return !!committed;
+      }, 'the latest committed generation must also be portable');
+      const check = [
+        'cd / && tar -xzpf -',
+        "node -e 'for (const n of [254,255]) require(\"assert\").strictEqual(require(\"fs\").readFileSync(Buffer.concat([Buffer.from(\"/workspace/bad\"), Buffer.from([n])]),\"utf8\"),String(n))'",
+      ].join(' && ');
+      execFileSync(
+        'docker',
+        ['run', '--rm', '-i', '--network=none', '--cap-drop=ALL',
+          '--security-opt=no-new-privileges', '--entrypoint=/bin/sh', testImage, '-c', check],
+        { input: fs.readFileSync(committed.snapshotPath), timeout: 30000 },
+      );
+      console.log('Verified both non-UTF-8 paths in the refreshed archive');
+    }
     // This is now a stale fork. Explicit snapshotId must not bypass the version guard.
     assert.equal(
       (

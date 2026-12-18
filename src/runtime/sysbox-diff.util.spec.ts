@@ -13,7 +13,7 @@ describe('buildManifestFindCommand', () => {
   });
   it('emits path<TAB>size for files and symlinks', () => {
     expect(cmd).toContain('-type f -o -type l');
-    expect(cmd).toContain('-printf "%p\\t%s\\n"');
+    expect(cmd).toContain('-printf "%p\\t%s\\0"');
   });
   it('drops stderr', () => {
     expect(cmd).toContain('2>/dev/null');
@@ -21,21 +21,38 @@ describe('buildManifestFindCommand', () => {
 });
 
 describe('parseManifest', () => {
-  it('parses path/size lines, tolerating CRLF and blanks', () => {
-    const m = parseManifest('/a\t10\r\n/b/c\t0\n\n/d\t999\n');
+  it('parses NUL-terminated records and keeps tabs in filenames', () => {
+    const m = parseManifest(Buffer.from('/a\t10\0/b/c\t0\0/weird\tname\t42\0'));
     expect(m.get('/a')).toBe(10);
     expect(m.get('/b/c')).toBe(0);
-    expect(m.get('/d')).toBe(999);
+    expect(m.get('/weird\tname')).toBe(42);
     expect(m.size).toBe(3);
   });
-  it('splits on the last tab so paths with tabs keep their size', () => {
-    const m = parseManifest('/weird\tname\t42\n');
-    expect(m.get('/weird\tname')).toBe(42);
+
+  it('rejects truncated or malformed input instead of inventing deletes', () => {
+    for (const bad of ['/bad\t5', 'name\0', '/bad\tNaN\0']) {
+      expect(() => parseManifest(Buffer.from(bad))).toThrow('manifest');
+    }
   });
-  it('skips malformed lines', () => {
-    const m = parseManifest('no-tab-here\n/ok\t5\n');
-    expect(m.has('no-tab-here')).toBe(false);
-    expect(m.get('/ok')).toBe(5);
+
+  it('compares by bytes even when two names render identically', () => {
+    const first = Buffer.from('/one\xfe\t1\0', 'latin1');
+    const second = Buffer.from('/one\xff\t1\0', 'latin1');
+    const sameText = Buffer.from('/one\uFFFD\t1\0');
+    const current = parseManifest(Buffer.concat([first, second, sameText]));
+    expect(current.size).toBe(3);
+    const changes = diffManifests(parseManifest(first), current);
+    expect(changes).toEqual([
+      { path: '/one\uFFFD', kind: 'A', pathBase64: second.subarray(0, 5).toString('base64') },
+      { path: '/one\uFFFD', kind: 'A' },
+    ]);
+  });
+
+  it('keeps regular Unicode paths in the original wire format', () => {
+    const current = parseManifest(Buffer.from('/Málaga/📁\t10\0'));
+    expect(diffManifests(new Map(), current)).toEqual([
+      { path: '/Málaga/📁', kind: 'A' },
+    ]);
   });
 });
 

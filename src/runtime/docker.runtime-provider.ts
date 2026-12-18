@@ -23,6 +23,7 @@ import { DockerHardeningConfig, ModuleConfig } from '../config/config.types';
 import { isImageAllowed } from './admission.util';
 import {
   buildManifestFindCommand,
+  InvalidManifestError,
   diffManifests,
   parseManifest,
 } from './sysbox-diff.util';
@@ -414,7 +415,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
         stdout: true,
         stderr: false,
       })) as unknown as Buffer;
-      return parseManifest(buf.toString('utf-8'));
+      return parseManifest(buf);
     } finally {
       await container.remove({ force: true }).catch(() => undefined);
     }
@@ -1256,8 +1257,9 @@ class DockerSandbox implements RuntimeSandbox {
       try {
         return await this.diffViaBaseManifest();
       } catch (err) {
-        // Never fail a snapshot over the diff strategy: fall back to docker
-        // diff (incomplete under sysbox, but better than throwing).
+        // An unavailable manifest walk can use the existing fallback. A
+        // corrupt record must never turn into a silently incomplete archive.
+        if (err instanceof InvalidManifestError) throw err;
         new Logger(DockerSandbox.name).warn(
           `sysbox manifest diff failed for ${this.name}, falling back to ` +
             `docker diff: ${(err as Error).message}`,
@@ -1272,6 +1274,11 @@ class DockerSandbox implements RuntimeSandbox {
       | Array<{ Path: string; Kind: number }>
       | null;
     if (!changes) return [];
+    // Docker's JSON API replaces invalid UTF-8 before we see it. Resolve
+    // ambiguous paths from the filesystem, including literal U+FFFD names.
+    if (changes.some((c) => c.Path.includes('\uFFFD'))) {
+      return this.diffViaBaseManifest();
+    }
     return changes.map((c) => ({
       path: c.Path,
       kind: c.Kind === 2 ? 'D' : c.Kind === 1 ? 'A' : 'C',
@@ -1307,7 +1314,7 @@ class DockerSandbox implements RuntimeSandbox {
     }
     if (!image) throw new Error('could not resolve base image for diff');
     const base = await this.ctx.getBaseManifest(image);
-    const out = await this.exec(buildManifestFindCommand());
+    const out = await this.execRaw(buildManifestFindCommand());
     const current = parseManifest(out.stdout);
     if (current.size === 0) {
       throw new Error('live manifest walk returned no entries');

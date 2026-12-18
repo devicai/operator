@@ -60,6 +60,8 @@ export interface ExecResult {
  */
 export interface FsChange {
   path: string;
+  /** Original absolute POSIX name when UTF-8 would alter its bytes. JSON-safe across workers. */
+  pathBase64?: string;
   kind: 'A' | 'C' | 'D';
 }
 

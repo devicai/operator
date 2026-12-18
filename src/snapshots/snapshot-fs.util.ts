@@ -12,6 +12,7 @@
  */
 
 import { posix } from 'path';
+import type { FsChange } from '../runtime/runtime-provider.interface';
 
 export type CleanupPreset = 'conservative' | 'none' | 'aggressive';
 
@@ -138,7 +139,7 @@ export function cleanupPrefixes(cfg: ExcludeConfig): string[] {
 
 export interface FullCapturePartition {
   /** Changed/added paths to archive, made relative to `/` (no leading slash). */
-  present: string[];
+  present: Array<string | Buffer>;
   /** Deleted paths (absolute) to `rm -rf` on restore. */
   deletes: string[];
   excludedCount: number;
@@ -150,21 +151,53 @@ export interface FullCapturePartition {
  * deleted sets (no point recording a delete under an excluded cache).
  */
 export function partitionChanges(
-  changes: Array<{ path: string; kind: 'A' | 'C' | 'D' }>,
+  changes: FsChange[],
   isExcluded: (p: string) => boolean,
 ): FullCapturePartition {
-  const present: string[] = [];
+  const present: FullCapturePartition['present'] = [];
   const deletes: string[] = [];
   let excludedCount = 0;
   for (const c of changes) {
+    // Deletion metadata is UTF-8. Replaying a replacement character here
+    // could remove a different base file, so never accept a binary tombstone.
+    if (c.kind === 'D' && c.pathBase64 !== undefined) {
+      throw new Error('Non-UTF-8 snapshot deletion');
+    }
     if (isExcluded(c.path)) {
       excludedCount++;
       continue;
     }
+    if (/[\r\n\0]/.test(c.path) || c.path.split('/').includes('..')) {
+      throw new Error('Unrepresentable path in the snapshot manifest');
+    }
     if (c.kind === 'D') deletes.push(c.path);
-    else present.push(c.path.replace(/^\/+/, '')); // relative to /
+    else present.push(relativeArchiveName(c));
   }
   return { present, deletes, excludedCount };
+}
+
+function relativeArchiveName(c: FsChange): string | Buffer {
+  if (c.pathBase64 === undefined) return c.path.replace(/^\/+/, '');
+  const raw = Buffer.from(c.pathBase64, 'base64');
+  // The actual bytes must correspond to the absolute path we filtered.
+  if (
+    raw.toString('base64') !== c.pathBase64 ||
+    raw.toString('utf8') !== c.path ||
+    !/^\/[^/]/.test(c.path)
+  ) {
+    throw new Error('Inconsistent snapshot path bytes');
+  }
+  return raw.subarray(1);
+}
+
+/** GNU tar reads this with --verbatim-files-from. BusyBox reads literal lines. */
+export function archiveFileList(present: FullCapturePartition['present']): Buffer {
+  const newline = Buffer.from('\n');
+  const chunks: Buffer[] = [];
+  for (const name of present) {
+    chunks.push(typeof name === 'string' ? Buffer.from(name) : name, newline);
+  }
+  return Buffer.concat(chunks);
 }
 
 /** Shell-quote a single argument for POSIX sh. */
@@ -177,7 +210,7 @@ export function sh(value: string): string {
  * is not a concrete absolute path (no root, no relative, no traversal).
  */
 export function isSafeDeletePath(p: string): boolean {
-  if (typeof p !== 'string' || !p.startsWith('/') || p.split('/').includes('..'))
+  if (typeof p !== 'string' || /[\r\n\0]/.test(p) || !p.startsWith('/') || p.split('/').includes('..'))
     return false;
   const target = posix.normalize(p).replace(/\/$/, '');
   return target !== '' && !DOCKER_NETWORK_FILES.includes(target);
