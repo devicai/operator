@@ -468,6 +468,7 @@ export class SnapshotsService implements OnModuleInit {
         memoryMib: sandboxDoc.memoryMib,
         envVars: sandboxDoc.envVars ?? {},
         ports: sandboxDoc.ports ?? {},
+        networkPolicy: sandboxDoc.networkPolicy ?? 'allow-all',
         exposedHttpPort: sandboxDoc.exposedHttpPort,
         snapshotPath,
         sizeBytes: 0,
@@ -867,6 +868,7 @@ export class SnapshotsService implements OnModuleInit {
         cpus: dto.cpus ?? snapshot.cpus,
         memoryMib: restoreMemoryMib,
         envVars: snapshot.envVars ?? {},
+        networkPolicy: snapshot.networkPolicy ?? 'allow-all',
         ports,
         exposedHttpPort,
         ttlSeconds,
@@ -941,7 +943,7 @@ export class SnapshotsService implements OnModuleInit {
         memoryMib: restoreMemoryMib,
         env: snapshot.envVars ?? {},
         ports,
-        networkPolicy: 'allow-all',
+        networkPolicy: snapshot.networkPolicy ?? 'allow-all',
         // The container now starts from base+content, but this sandbox's own
         // snapshots must still be diffs against the base alone. Without this
         // the next capture would record only what changed after the restore,

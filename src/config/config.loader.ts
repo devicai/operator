@@ -53,6 +53,9 @@ export function loadConfig(configPath?: string): ModuleConfig {
   resolved.extensions = resolved.extensions ?? { properties: [] };
   resolved.logging = resolved.logging ?? { level: 'info', format: 'json' };
   resolved.auth = resolved.auth ?? { enabled: false, strategy: 'none' };
+  if (resolved.auth.enabled && resolved.auth.strategy !== 'api-key') {
+    throw new Error('Only API key authentication is supported when auth is enabled');
+  }
   resolved.redis = resolved.redis ?? { url: 'redis://localhost:6379' };
   resolved.defaults = resolved.defaults ?? {
     defaultImage: 'node:24',
