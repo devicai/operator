@@ -1,3 +1,4 @@
+import { checkLinkMode } from '../ingress/access-policy';
 import {
   Injectable,
   Inject,
@@ -431,6 +432,7 @@ export class SnapshotsService implements OnModuleInit {
     dto: CreateSnapshotDto,
     scope: ExtensionScope,
   ): Promise<SnapshotDocument> {
+    checkLinkMode(this.config.ingress, dto.ingressAccess);
     const sandboxDoc = await this.findSandbox(dto.sandboxId, scope);
     if (sandboxDoc.status !== SandboxStatus.RUNNING) {
       throw new BadRequestException(
@@ -453,6 +455,7 @@ export class SnapshotsService implements OnModuleInit {
       {
         snapshotId,
         sandboxId: sandboxDoc.sandboxId,
+        ingressAccess: dto.ingressAccess,
         name: dto.name || `snapshot-${snapshotId}`,
         description: dto.description || '',
         status: SnapshotStatus.CREATING,
@@ -721,6 +724,7 @@ export class SnapshotsService implements OnModuleInit {
     scope: ExtensionScope,
     options: { skipMemoryCheck: boolean; hotReserved: boolean },
   ): Promise<RestoreResult> {
+    checkLinkMode(this.config.ingress, dto.ingressAccess);
     const snapshot = await this.findById(snapshotId, scope);
 
     // Its very first capture is still running: same situation as a re-save,
@@ -782,6 +786,10 @@ export class SnapshotsService implements OnModuleInit {
         snapshot.snapshotId,
       );
       if (owner) {
+        // Attaching is idempotent and must never weaken an existing session.
+        if (dto.ingressAccess !== undefined && dto.ingressAccess !== (owner.ingressAccess ?? 'inherit')) {
+          throw new ConflictException('Update the running sandbox access explicitly before reattaching');
+        }
         const attached = await this.attachToOwner(owner, dto);
         return { sandbox: attached, attached: true };
       }
@@ -866,6 +874,7 @@ export class SnapshotsService implements OnModuleInit {
         // Never for a pool pod: it must expire on the pool's terms, and the
         // flag is written for real at claim time.
         autoExtend: options.hotReserved ? false : (dto.autoExtend ?? false),
+        ingressAccess: dto.ingressAccess,
         ...(isLinked ? { snapshotId: snapshot.snapshotId } : {}),
         hotReserved: options.hotReserved,
         commandCount: 0,
@@ -1179,6 +1188,10 @@ export class SnapshotsService implements OnModuleInit {
       }
     }
 
+    if (dto.ingressAccess !== undefined) {
+      checkLinkMode(this.config.ingress, dto.ingressAccess);
+      set.ingressAccess = dto.ingressAccess;
+    }
     if (dto.autoRestart !== undefined) set.autoRestart = dto.autoRestart;
 
     if (dto.startCommand !== undefined) {
@@ -1371,6 +1384,7 @@ export class SnapshotsService implements OnModuleInit {
     const snapshotPath = join(SNAPSHOTS_DIR, `${snapshotId}.tar.gz`);
 
     try {
+      checkLinkMode(this.config.ingress, dto.ingressAccess);
       const { files } = await zipToTarGz(file.path, snapshotPath);
 
       let sizeBytes = 0;
@@ -1382,6 +1396,7 @@ export class SnapshotsService implements OnModuleInit {
         {
           snapshotId,
           sandboxId: snapshotId,
+          ingressAccess: dto.ingressAccess,
           name: dto.name || `imported-${snapshotId}`,
           description: dto.description || '',
           status: SnapshotStatus.READY,

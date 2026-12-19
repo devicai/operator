@@ -5,6 +5,7 @@
  */
 const { spawn, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -45,13 +46,39 @@ async function req(method, route, body, expected = 200) {
     expected === null ||
       r.status === expected ||
       (expected === 200 && r.status === 201),
-    `${method} ${route}: ${r.status} ${text.slice(0, 500)}`,
+    `${method} ${route}: ${r.status} ${route.endsWith('/signed-url') ? '' : text.slice(0, 500)}`,
   );
   if (data?.sandboxId && route.includes('sandboxes') && method === 'POST')
     sandboxes.add(data.sandboxId);
   if (data?.snapshotId && route === '/snapshots' && method === 'POST')
     snapshots.add(data.snapshotId);
   return expected === null ? { status: r.status, data } : data;
+}
+// Connect directly to the local proxy, preserving the wildcard host used
+// in the signature. Never log the query or follow a redirect off loopback.
+function visit(url, path, cookie, onHeaders) {
+  const target = new URL(url);
+  return new Promise((resolve, reject) => {
+    http.get({
+      host: '127.0.0.1',
+      port: 3839,
+      headers: { host: target.host, ...(cookie && { cookie }) },
+      path: path ?? target.pathname + target.search,
+    }, (response) => {
+      response.resume();
+      onHeaders?.(response.headers);
+      resolve(response.statusCode);
+    }).on('error', reject);
+  });
+}
+async function checkSignedLink(resource) {
+  const endpoint = resource + '/signed-url';
+  assert.equal((await fetch(base + endpoint, { method: 'POST' })).status, 401);
+  const grant = await req('POST', endpoint);
+  assert.ok(Date.parse(grant.expiresAt) > Date.now());
+  assert.equal(await visit(grant.url, '/'), 403);
+  assert.equal(await visit(grant.url, '/__devic/status'), 403);
+  assert.equal(await visit(grant.url), 303);
 }
 async function restore(id, linked = true) {
   const r = await req('POST', `/snapshots/${id}/restore`, {
@@ -145,6 +172,7 @@ async function until(fn, message) {
       ingress: {
         enabled: true,
         wildcardDomain: 'sandbox.localhost',
+        signingSecret: '${OPERATOR_QA_SIGNING_KEY}',
         proxyPort: 3839,
         proxyHost: '127.0.0.1',
       },
@@ -165,7 +193,11 @@ async function until(fn, message) {
     const log = fs.openSync(path.join(dir, 'app.log'), 'a', 0o600);
     app = spawn(process.execPath, [path.join(root, 'dist/main.js')], {
       cwd: dir,
-      env: { ...process.env, OPERATOR_QA_API_KEY: apiKey },
+      env: {
+        ...process.env,
+        OPERATOR_QA_API_KEY: apiKey,
+        OPERATOR_QA_SIGNING_KEY: crypto.randomBytes(32).toString('hex'),
+      },
       stdio: ['ignore', log, log],
     });
     await until(async () => {
@@ -182,6 +214,16 @@ async function until(fn, message) {
       ttlSeconds: 600,
       memoryMib: 256,
     });
+    const original = '/sandboxes/' + source.sandboxId;
+    assert.equal(source.effectiveIngressAccess, 'public');
+    assert.equal(await visit(source.publicUrl, '/__devic/status'), 200);
+    await req('POST', original + '/signed-url', undefined, 409);
+    await req('PATCH', original + '/ingress', { ingressAccess: null }, 400);
+    await req('PATCH', original + '/ingress', {}, 400);
+    await req('PATCH', original + '/ingress', { ingressAccess: 'signed' });
+    await checkSignedLink(original);
+    await req('PATCH', original + '/ingress', { ingressAccess: 'inherit' });
+    assert.equal(await visit(source.publicUrl, '/__devic/status'), 200);
     await verifyProfile(source.sandboxId);
     await command(
       source.sandboxId,
@@ -192,6 +234,13 @@ async function until(fn, message) {
       scope: captureScope,
     });
     await req('POST', `/sandboxes/${source.sandboxId}/stop`, { save: false });
+    const parent = '/snapshots/' + snapshot.snapshotId;
+    assert.equal(snapshot.ingressAccess, 'inherit');
+    await req('PATCH', parent, { ingressAccess: 'signed', slug: 'qa-signed' });
+    await checkSignedLink(parent);
+    assert.equal(await conn.db.collection('sandboxes').countDocuments({
+      snapshotId: snapshot.snapshotId,
+    }), 0, 'anonymous access and grant exchange never wake a sandbox');
     const attempts = await Promise.all(
       Array.from({ length: 8 }, () =>
         req(
@@ -237,8 +286,31 @@ async function until(fn, message) {
       3,
       'fork URLs unique',
     );
+    assert.ok(forks.every((fork) => fork.publicUrlRequiresToken));
+    await checkSignedLink('/sandboxes/' + forks[0].sandboxId);
+    const session = '/sandboxes/' + owner.sandboxId;
+    await checkSignedLink(session);
+    assert.equal((await req('GET', session + '/status')).publicUrlRequiresToken, true);
+    await req('POST', parent + '/restore', { ingressAccess: 'public' }, 409);
+    await req('PATCH', session + '/ingress', { ingressAccess: 'public' });
+    assert.equal((await req('GET', parent)).publicUrlRequiresToken, false);
+    assert.equal((await restore(snapshot.snapshotId)).ingressAccess, 'public');
     const key = 'sandbox:ingress:' + owner.subdomain;
+    await redis.del(key);
+    assert.equal(await visit(owner.publicUrl, '/__devic/status'), 200);
     assert.equal(JSON.parse(await redis.get(key)).sandboxId, owner.sandboxId);
+    await req('PATCH', session + '/ingress', { ingressAccess: 'inherit' });
+    assert.equal(await visit(owner.publicUrl), 403);
+    await req('PATCH', parent, { ingressAccess: 'public' });
+    assert.equal((await req('GET', session)).publicUrlRequiresToken, false);
+    await req('PATCH', parent, { ingressAccess: 'signed' });
+    assert.equal(await visit(owner.publicUrl), 403);
+    assert.ok((await req('GET', '/snapshots')).data.some(
+      (s) => s.snapshotId === snapshot.snapshotId && s.publicUrlRequiresToken,
+    ));
+    assert.ok((await req('GET', '/sandboxes')).data.some(
+      (s) => s.sandboxId === owner.sandboxId && s.publicUrlRequiresToken,
+    ));
     registry = new IngressRegistry(config);
     await assert.rejects(
       () =>
@@ -383,7 +455,22 @@ async function until(fn, message) {
       ).status,
       409,
     );
+    // A real visit with the exchanged cookie must wake exactly one owner
+    // and restore what was saved. No guest port is exposed by this fixture.
+    const grant = await req('POST', parent + '/signed-url');
+    let cookie;
+    const exchanged = await visit(grant.url, undefined, undefined, (headers) => {
+      cookie = headers['set-cookie']?.[0]?.split(';')[0];
+    });
+    assert.equal(exchanged, 303);
+    assert.ok(cookie);
+    assert.equal(await visit(grant.url, '/'), 403);
+    assert.equal(await visit(grant.url, '/', cookie), 503);
+    await until(async () => !!(await redis.get(key)), 'signed visit did not publish an owner');
     const next = await restore(snapshot.snapshotId);
+    assert.equal(next.attachedToExisting, true);
+    assert.equal(next.publicUrlRequiresToken, true);
+    assert.equal(JSON.parse(await redis.get(key)).sandboxId, next.sandboxId);
     await verifyProfile(next.sandboxId);
     assert.match(
       await command(next.sandboxId, 'cat /workspace/marker'),
@@ -432,6 +519,23 @@ async function until(fn, message) {
       await command(rescueSession.sandboxId, 'cat /workspace/recovery'),
       /preserved/,
     );
+    // Claim a prewarmed sibling with a stronger override than its parent.
+    await req('PUT', '/hot-pool/config', {
+      enabled: true, snapshotId: rescue.snapshotId, targetSize: 1,
+    });
+    const waiting = () => conn.db.collection('sandboxes').findOne({
+      hotReserved: true, status: 'running', 'metadata.hotPoolSnapshotId': rescue.snapshotId,
+    });
+    await until(waiting, 'pool did not prewarm');
+    const warm = await req('POST', '/sandboxes', {
+      useHotPool: true, ingressAccess: 'signed', ttlSeconds: 600,
+    });
+    assert.equal(warm.claimedFromHotPool, true);
+    assert.equal(warm.ingressAccess, 'signed');
+    await checkSignedLink('/sandboxes/' + warm.sandboxId);
+    await until(waiting, 'pool did not refill');
+    await req('PUT', '/hot-pool/config', { enabled: false });
+    await until(async () => !(await waiting()), 'pool did not drain');
     // Sweep against the real repository must keep preserved disks.
     await conn.db
       .collection('sandboxes')
@@ -457,6 +561,10 @@ async function until(fn, message) {
         scope: captureScope,
         concurrentRestores: 8,
         singleOwner: true,
+        signedLinks: true,
+        signedWake: true,
+        signedHotClaim: true,
+        ownerRouteRepair: true,
         saveVersionCAS: true,
         forkUrls: true,
         atomicRoutes: true,

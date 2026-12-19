@@ -1,3 +1,4 @@
+import { LinkPolicyService } from './link-policy.service';
 import { Global, Module } from '@nestjs/common';
 import { IngressRegistry } from './ingress-registry';
 import { IngressService } from './ingress.service';
@@ -17,10 +18,11 @@ import { SandboxWakeupService } from './sandbox-wakeup.service';
 @Module({
   providers: [
     IngressRegistry,
+    LinkPolicyService,
     IngressService,
     IngressProxyServer,
     SandboxWakeupService,
   ],
-  exports: [IngressService, SandboxWakeupService],
+  exports: [IngressService, LinkPolicyService, SandboxWakeupService],
 })
 export class IngressModule {}

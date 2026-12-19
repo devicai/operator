@@ -1,7 +1,9 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsInt, IsOptional, IsString, Min } from 'class-validator';
 
-export class ClaimHotDto {
+import { LinkOptionsDto } from '../../ingress/access.dto';
+
+export class ClaimHotDto extends LinkOptionsDto {
   @ApiPropertyOptional({
     description:
       'External binding identifier to attach to the claimed sandbox. ' +

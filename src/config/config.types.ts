@@ -450,6 +450,10 @@ export interface HotPoolHealthProbeConfig {
  * terminated upstream (Cloudflare / CDN / external LB).
  */
 export interface IngressConfig {
+  /** Default for links without a resource override. Legacy configs stay public. */
+  access?: 'signed' | 'public';
+  signingSecret?: string;
+  tokenTtlSeconds?: number;
   /** Master switch. When false, sandboxes are never published. */
   enabled: boolean;
   /**

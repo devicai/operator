@@ -1,7 +1,8 @@
+import { LinkOptionsDto } from '../../ingress/access.dto';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsBoolean, IsString, IsOptional, IsNumber, IsObject, Min, Max } from 'class-validator';
 
-export class CreateSandboxDto {
+export class CreateSandboxDto extends LinkOptionsDto {
   @ApiPropertyOptional({
     default: false,
     description:

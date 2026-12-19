@@ -1,9 +1,10 @@
+import { LinkOptionsDto } from '../../ingress/access.dto';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsString, IsOptional, IsIn, IsBoolean } from 'class-validator';
 
 export type SnapshotScope = 'full' | 'workdir';
 
-export class CreateSnapshotDto {
+export class CreateSnapshotDto extends LinkOptionsDto {
   @ApiProperty({ description: 'ID of the sandbox to snapshot' })
   @IsString()
   sandboxId: string;

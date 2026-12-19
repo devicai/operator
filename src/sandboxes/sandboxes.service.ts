@@ -1,3 +1,5 @@
+import { LinkPolicyService } from '../ingress/link-policy.service';
+import { checkLinkMode, LinkMode } from '../ingress/access-policy';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { ForbiddenException } from '@nestjs/common';
 import { browserControlRequest, browserRequest, browserStreamRequest } from './browser-request';
@@ -77,6 +79,7 @@ export class SandboxesService {
     private readonly snapshotsService: SnapshotsService,
     private readonly resourceUsage: ResourceUsageService,
     @Inject(RUNTIME_PROVIDER) private readonly runtime: RuntimeProvider,
+    private readonly linkPolicy: LinkPolicyService,
     @Optional() private readonly ingressService?: IngressService,
     @Optional()
     @Inject(forwardRef(() => HotPoolService))
@@ -84,6 +87,7 @@ export class SandboxesService {
   ) {}
 
   async create(dto: CreateSandboxDto, scope: ExtensionScope): Promise<SandboxDocument> {
+    checkLinkMode(this.config.ingress, dto.ingressAccess);
     if (dto.useHotPool && !dto.browserEnabled && this.hotPool) {
       try {
         // The pool serves whatever it pre-warmed, so image/cpu/memory of a
@@ -95,6 +99,7 @@ export class SandboxesService {
           bindingId: dto.bindingId,
           ttlSeconds,
           autoExtend: dto.autoExtend,
+          ingressAccess: dto.ingressAccess,
         }, true);
         this.logger.log(
           `Sandbox ${claimed.sandboxId} served from hot pool (binding=${dto.bindingId ?? '-'})`,
@@ -204,6 +209,7 @@ export class SandboxesService {
         sandboxId,
         name: containerName,
         profileId: dto.profileId,
+        ingressAccess: dto.ingressAccess,
         status: SandboxStatus.CREATING,
         image,
         workdir,
@@ -349,6 +355,18 @@ export class SandboxesService {
       return this.sandboxRepo.find(filter, scope, options);
     }
     return this.sandboxRepo.findByActivity(filter, scope, options);
+  }
+
+  async updateIngress(id: string, mode: LinkMode, scope: ExtensionScope) {
+    checkLinkMode(this.config.ingress, mode);
+    const sandbox = await this.findById(id, scope);
+    const updated = await this.sandboxRepo.updateOne(
+      { sandboxId: sandbox.sandboxId, hotReserved: { $ne: true }, status: SandboxStatus.RUNNING } as any,
+      { $set: { ingressAccess: mode } },
+      scope,
+    );
+    if (!updated) throw new ConflictException('Only a running sandbox can change its link policy');
+    return updated;
   }
 
   async findById(id: string, scope: ExtensionScope): Promise<SandboxDocument> {
@@ -1301,9 +1319,11 @@ export class SandboxesService {
 
   async getStatus(id: string, scope: ExtensionScope) {
     const doc = await this.findById(id, scope);
+    const [access] = await this.linkPolicy.forSandboxes([doc]);
     const remainingMs = Math.max(0, new Date(doc.expiresAt).getTime() - Date.now());
 
     return {
+      ...access,
       sandboxId: doc.sandboxId,
       status: doc.status,
       image: doc.image,

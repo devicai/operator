@@ -1,3 +1,5 @@
+export type LinkMode = 'inherit' | 'public' | 'signed';
+
 export type SandboxStatus =
   | 'pending'
   | 'creating'
@@ -10,6 +12,7 @@ export type SandboxStatus =
   | 'recovery_stopping';
 
 export interface SandboxDto {
+  ingressAccess?: LinkMode;
   browserEnabled?: boolean;
   _id: string;
   sandboxId: string;
@@ -51,6 +54,8 @@ export interface SandboxDto {
   exposedHttpPort?: number;
   subdomain?: string;
   publicUrl?: string;
+  publicUrlRequiresToken?: boolean;
+  effectiveIngressAccess?: 'public' | 'signed';
   internalEndpoint?: string;
   metadata: Record<string, any>;
   createdAt: string;
@@ -91,6 +96,7 @@ export interface CreateSandboxProfileDto {
 export interface UpdateSandboxProfileDto extends Partial<CreateSandboxProfileDto> {}
 
 export interface CreateSandboxDto {
+  ingressAccess?: LinkMode;
   browserEnabled?: boolean;
   profileId?: string;
   bindingId?: string;
@@ -114,6 +120,10 @@ export interface CommandResult {
 }
 
 export interface SandboxStatusResult {
+  ingressAccess?: LinkMode;
+  publicUrl?: string;
+  publicUrlRequiresToken?: boolean;
+  effectiveIngressAccess?: 'public' | 'signed';
   browserEnabled?: boolean;
   sandboxId: string;
   status: SandboxStatus;
@@ -185,6 +195,8 @@ export interface UpdateMcpProfileDto {
 export type SnapshotStatus = 'creating' | 'ready' | 'restoring' | 'failed';
 
 export interface SnapshotDto {
+  ownerSandboxId?: string;
+  ingressAccess?: LinkMode;
   _id: string;
   snapshotId: string;
   sandboxId: string;
@@ -207,6 +219,8 @@ export interface SnapshotDto {
   slug?: string;
   /** Address the snapshot is served at, derived by the server from its slug. */
   publicUrl?: string;
+  publicUrlRequiresToken?: boolean;
+  effectiveIngressAccess?: 'public' | 'signed';
   /** Restore on visit to the public URL. Absent means enabled (opt-out). */
   autoRestart?: boolean;
   /**
@@ -259,6 +273,7 @@ export type SaveStage =
 
 /** How a snapshot is served: its address, whether it wakes, and what it starts. */
 export interface UpdateSnapshotDto {
+  ingressAccess?: LinkMode;
   slug?: string | null;
   autoRestart?: boolean;
   startCommand?: string | null;
@@ -280,12 +295,14 @@ export interface UpdatedSnapshotDto extends SnapshotDto {
 }
 
 export interface CreateSnapshotDto {
+  ingressAccess?: LinkMode;
   sandboxId: string;
   name?: string;
   description?: string;
 }
 
 export interface RestoreSnapshotDto {
+  ingressAccess?: LinkMode;
   name?: string;
   ttlSeconds?: number;
   cpus?: number;
@@ -295,6 +312,7 @@ export interface RestoreSnapshotDto {
 }
 
 export interface ImportSnapshotDto {
+  ingressAccess?: LinkMode;
   name?: string;
   description?: string;
   workdir?: string;
@@ -387,6 +405,7 @@ export interface HotPoolStatus {
 }
 
 export interface ClaimHotDto {
+  ingressAccess?: LinkMode;
   bindingId?: string;
   ttlSeconds?: number;
   autoExtend?: boolean;

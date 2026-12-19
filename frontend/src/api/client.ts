@@ -1,5 +1,6 @@
 import axios, { AxiosResponse } from 'axios';
 import type {
+  LinkMode,
   PaginatedResponse,
   SandboxDto,
   CreateSandboxDto,
@@ -63,6 +64,9 @@ api.interceptors.response.use(
 
 // Sandboxes
 export const sandboxesApi = {
+  updateIngress(id: string, ingressAccess: LinkMode) {
+    return api.patch<SandboxDto>(`/sandboxes/${encodeURIComponent(id)}/ingress`, { ingressAccess });
+  },
   recover: (id: string) => api.post<SandboxDto>(`/sandboxes/${id}/recover`),
   getAll(params?: {
     limit?: number;
@@ -200,6 +204,7 @@ export const snapshotsApi = {
     formData.append('file', file);
     if (dto.name) formData.append('name', dto.name);
     if (dto.description) formData.append('description', dto.description);
+    if (dto.ingressAccess) formData.append('ingressAccess', dto.ingressAccess);
     if (dto.workdir) formData.append('workdir', dto.workdir);
     if (dto.image) formData.append('image', dto.image);
     return api.post('/snapshots/import', formData, {
@@ -237,3 +242,7 @@ export const hotPoolApi = {
 };
 
 export default api;
+
+export function issueIngressUrl(resource: 'sandboxes' | 'snapshots', id: string) {
+  return api.post<{ url: string; expiresAt: string }>(`/${resource}/${encodeURIComponent(id)}/signed-url`);
+}

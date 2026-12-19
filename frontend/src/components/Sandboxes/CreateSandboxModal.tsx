@@ -1,3 +1,4 @@
+import { LinkAccessField } from '../LinkAccess';
 import { Checkbox, Form, Input, InputNumber, Modal, Select, message, Divider, Typography } from 'antd';
 import { useCreateSandbox } from '../../hooks/useSandboxes';
 import { useRestoreSnapshot } from '../../hooks/useSnapshots';
@@ -32,6 +33,7 @@ const CreateSandboxModal: React.FC<Props> = ({ open, onCancel }) => {
           id: snapshotId,
           dto: {
             linked: false,
+            ingressAccess: rest.ingressAccess,
             ttlSeconds: rest.ttlSeconds,
             cpus: rest.cpus,
             memoryMib: rest.memoryMib,
@@ -137,6 +139,7 @@ const CreateSandboxModal: React.FC<Props> = ({ open, onCancel }) => {
             <InputNumber min={60} max={7200} placeholder="1800" style={{ width: '100%' }} />
           </Form.Item>
         </div>
+        <LinkAccessField snapshot={!!selectedSnapshotId} />
         <Form.Item name="autoExtend" valuePropName="checked" style={{ marginBottom: 0 }}>
           <Checkbox>Auto-extend while in use</Checkbox>
         </Form.Item>

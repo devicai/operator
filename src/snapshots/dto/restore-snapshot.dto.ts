@@ -1,7 +1,8 @@
+import { LinkOptionsDto } from '../../ingress/access.dto';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsString, IsOptional, IsNumber, IsBoolean, Min, Max } from 'class-validator';
 
-export class RestoreSnapshotDto {
+export class RestoreSnapshotDto extends LinkOptionsDto {
   @ApiPropertyOptional({ description: 'Custom name for the restored sandbox' })
   @IsOptional()
   @IsString()

@@ -77,7 +77,8 @@ export function useUpdateSnapshot() {
     mutationFn: ({ id, dto }: { id: string; dto: UpdateSnapshotDto }) =>
       snapshotsApi.update(id, dto).then((r) => r.data),
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['snapshots'] });
+      qc.invalidateQueries({ queryKey: [SNAPSHOTS_KEY] });
+      qc.invalidateQueries({ queryKey: [SANDBOXES_KEY] });
     },
   });
 }

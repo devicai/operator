@@ -117,6 +117,8 @@ export function loadConfig(configPath?: string): ModuleConfig {
       );
     }
     resolved.ingress = {
+      access: 'public',
+      tokenTtlSeconds: 300,
       publicScheme: 'https',
       proxyPort: 8080,
       proxyHost: '0.0.0.0',
@@ -125,6 +127,42 @@ export function loadConfig(configPath?: string): ModuleConfig {
       registryMaxTtlSeconds: 24 * 60 * 60,
       ...resolved.ingress,
     };
+    const cfg = resolved.ingress;
+    if (!['signed', 'public'].includes(cfg.access!))
+      throw new Error('Invalid ingress.access');
+    if (cfg.access === 'signed' || cfg.signingSecret !== undefined) {
+      if (resolved.runtime.docker?.allowHostPortPublishing) {
+        throw new Error('Signed ingress requires disabled Docker host port publishing');
+      }
+      if (
+        cfg.publicScheme !== 'https' ||
+        typeof cfg.signingSecret !== 'string' ||
+        Buffer.byteLength(cfg.signingSecret.trim()) < 32 ||
+        !Number.isInteger(cfg.tokenTtlSeconds) ||
+        cfg.tokenTtlSeconds! < 1 ||
+        cfg.tokenTtlSeconds! > 3600
+      ) {
+        throw new Error(
+          'Signed ingress requires HTTPS, a signing secret of at least 32 bytes and a TTL of 1–3600 seconds',
+        );
+      }
+      const keys = resolved.auth.apiKeys;
+      if (
+        resolved.auth.enabled !== true ||
+        resolved.auth.strategy !== 'api-key' ||
+        !keys?.length ||
+        keys.some(
+          (k) =>
+            !k.key?.trim() ||
+            k.key === 'dev-key-local' ||
+            k.key === cfg.signingSecret,
+        )
+      ) {
+        throw new Error(
+          'Signed ingress requires API key authentication with independent, non-default keys',
+        );
+      }
+    }
   }
 
   return resolved;

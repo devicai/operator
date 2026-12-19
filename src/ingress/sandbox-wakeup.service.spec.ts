@@ -104,6 +104,19 @@ describe('SandboxWakeupService', () => {
     ...over,
   });
 
+  it('only wakes the exact snapshot named by a signed grant', async () => {
+    snapshots.set('my-app', readySnapshot());
+    const restore = jest.fn(async () => ({ sandboxId: 'newBox' }));
+    service.registerRestorer(restore);
+    const expires = Math.floor(Date.now() / 1000) + 60;
+    for (const subject of ['snap-previous', 'box-snap1']) {
+      expect(await service.wake('my-app', { subject, expires })).toEqual({ kind: 'unknown' });
+    }
+    expect(registry.claimWakeup).not.toHaveBeenCalled();
+    expect((await service.wake('my-app', { subject: 'snap-snap1', expires })).kind).toBe('waking');
+    expect(restore).toHaveBeenCalledTimes(1);
+  });
+
   it('restores the snapshot behind a dormant subdomain', async () => {
     snapshots.set('my-app', readySnapshot());
     const restore = jest.fn(async () => ({ sandboxId: 'newBox' }));

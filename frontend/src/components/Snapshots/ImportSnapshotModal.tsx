@@ -1,3 +1,4 @@
+import { LinkAccessField } from '../LinkAccess';
 import { useState } from 'react';
 import { Form, Input, Modal, Progress, Typography, Upload, message } from 'antd';
 import type { UploadFile } from 'antd';
@@ -38,7 +39,7 @@ const ImportSnapshotModal: React.FC<ImportSnapshotModalProps> = ({ open, onClose
       setProgress(0);
       const snapshot = await importSnapshot.mutateAsync({
         file,
-        dto: { name: values.name, description: values.description },
+        dto: { ingressAccess: values.ingressAccess, name: values.name, description: values.description },
         onProgress: setProgress,
       });
       message.success(`Snapshot ${snapshot.name} imported`);
@@ -92,6 +93,7 @@ const ImportSnapshotModal: React.FC<ImportSnapshotModalProps> = ({ open, onClose
         <Form.Item label="Description" name="description">
           <Input.TextArea rows={2} />
         </Form.Item>
+        <LinkAccessField />
       </Form>
     </Modal>
   );
