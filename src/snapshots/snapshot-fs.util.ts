@@ -167,7 +167,13 @@ export function partitionChanges(
       excludedCount++;
       continue;
     }
-    if (/[\r\n\0]/.test(c.path) || c.path.split('/').includes('..')) {
+    // Both tar readers use LF as the separator and preserve literal CR bytes.
+    // Keep the stricter restore policy for deletion metadata.
+    if (
+      /[\n\0]/.test(c.path) ||
+      (c.kind === 'D' && c.path.includes('\r')) ||
+      c.path.split('/').includes('..')
+    ) {
       throw new Error('Unrepresentable path in the snapshot manifest');
     }
     if (c.kind === 'D') deletes.push(c.path);

@@ -319,11 +319,12 @@ async function until(fn, message) {
       409,
     );
     // On Linux these two different POSIX names both render as "bad�".
+    // The third ends with a literal CR. Only LF separates archive entries.
     // A restore from the Docker cache alone would mask a failed archive.
     if (captureScope === 'full') {
       await command(
         owner.sandboxId,
-        "node -e 'for (const n of [254,255]) require(\"fs\").writeFileSync(Buffer.concat([Buffer.from(\"/workspace/bad\"), Buffer.from([n])]),String(n))'",
+        "node -e 'for (const n of [254,255,13]) require(\"fs\").writeFileSync(Buffer.concat([Buffer.from(\"/workspace/bad\"), Buffer.from([n])]),String(n))'",
       );
     }
     await command(owner.sandboxId, 'echo committed > /workspace/marker');
@@ -340,7 +341,7 @@ async function until(fn, message) {
       }, 'the latest committed generation must also be portable');
       const check = [
         'cd / && tar -xzpf -',
-        "node -e 'for (const n of [254,255]) require(\"assert\").strictEqual(require(\"fs\").readFileSync(Buffer.concat([Buffer.from(\"/workspace/bad\"), Buffer.from([n])]),\"utf8\"),String(n))'",
+        "node -e 'for (const n of [254,255,13]) require(\"assert\").strictEqual(require(\"fs\").readFileSync(Buffer.concat([Buffer.from(\"/workspace/bad\"), Buffer.from([n])]),\"utf8\"),String(n))'",
       ].join(' && ');
       execFileSync(
         'docker',
@@ -348,7 +349,7 @@ async function until(fn, message) {
           '--security-opt=no-new-privileges', '--entrypoint=/bin/sh', testImage, '-c', check],
         { input: fs.readFileSync(committed.snapshotPath), timeout: 30000 },
       );
-      console.log('Verified both non-UTF-8 paths in the refreshed archive');
+      console.log('Verified both non-UTF-8 paths and a trailing CR in the refreshed archive');
     }
     // This is now a stale fork. Explicit snapshotId must not bypass the version guard.
     assert.equal(

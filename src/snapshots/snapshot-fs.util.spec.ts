@@ -132,7 +132,29 @@ describe('binary snapshot names', () => {
     ], () => false)).toThrow('deletion');
   });
 
-  it('does not split a filename at embedded line breaks', () => {
+  it('keeps carriage returns in added and changed paths, including binary names', () => {
+    const raw = Buffer.from('work/file\xff\r', 'latin1');
+    const base = parseManifest(Buffer.from('/work/a\rb\t1\0'));
+    const current = parseManifest(Buffer.concat([
+      Buffer.from('/work/a\rb\t2\0/'), raw, Buffer.from('\t3\0'),
+    ]));
+    const { present } = partitionChanges(diffManifests(base, current), () => false);
+    expect(archiveFileList(present)).toEqual(
+      Buffer.concat([Buffer.from('work/a\rb\n'), raw, Buffer.from('\n')]),
+    );
+  });
+
+  it('rejects CR in deletions, embedded NUL, traversal and CRLF', () => {
+    for (const path of ['/work/x\0y', '/work/../x', '/work/x\r\ny']) {
+      expect(() => partitionChanges([{ path, kind: 'A' }], () => false))
+        .toThrow('manifest');
+    }
+    expect(() => partitionChanges([{ path: '/x\r', kind: 'D' }], () => false))
+      .toThrow('manifest');
+    expect(isSafeDeletePath('/x\r')).toBe(false);
+  });
+
+  it('does not split a filename at an embedded LF', () => {
     const snapshot = parseManifest(Buffer.from('/a\n/b\t4\0'));
     expect(snapshot.size).toBe(1);
     expect(() => partitionChanges(diffManifests(new Map(), snapshot), () => false))
