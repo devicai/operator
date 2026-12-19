@@ -1,3 +1,4 @@
+import type { LinkMode } from '../ingress/access-policy';
 import { Inject, Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { FilterQuery, Model } from 'mongoose';
@@ -15,6 +16,25 @@ export class SandboxRepository extends BaseRepository<SandboxDocument> {
     @Inject(EXTENSIONS_TOKEN) extensions: ExtensionProperty[],
   ) {
     super(sandboxModel, 'Sandbox', extensions);
+  }
+
+  /** Internal, read-only policy projection. Never load credentials or payloads into the proxy. */
+  async linkSettings(ids: string[]) {
+    if (!ids.length) return [];
+    return this.sandboxModel
+      .find({ sandboxId: { $in: [...new Set(ids)] } })
+      .select({
+        'metadata.restoredFrom': 1,
+        'metadata.hotPoolSnapshotId': 1,
+        subdomain: 1,
+        hotReserved: 1,
+        status: 1,
+        sandboxId: 1,
+        snapshotId: 1,
+        ingressAccess: 1,
+      })
+      .lean()
+      .exec();
   }
 
   async findByBinding(bindingId: string, scope: ExtensionScope): Promise<SandboxDocument | null> {
@@ -61,6 +81,7 @@ export class SandboxRepository extends BaseRepository<SandboxDocument> {
       ttlSeconds: number;
       maxTtlSeconds: number;
       autoExtend?: boolean;
+      ingressAccess?: LinkMode;
     },
   ): Promise<SandboxDocument | null> {
     const cappedTtl = Math.min(update.ttlSeconds, update.maxTtlSeconds);
@@ -75,6 +96,7 @@ export class SandboxRepository extends BaseRepository<SandboxDocument> {
       // A pod idling in the pool must never renew itself; the flag is written
       // at claim time, when the sandbox starts serving a real owner.
       autoExtend: update.autoExtend ?? false,
+      ingressAccess: update.ingressAccess ?? 'inherit',
       // Kept for backwards compatibility with clients reading the metadata bag;
       // `claimedAt` is the queryable, indexed source of truth.
       'metadata.hotClaimedAt': claimedAt.toISOString(),

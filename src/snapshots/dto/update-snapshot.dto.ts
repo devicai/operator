@@ -1,3 +1,4 @@
+import { LinkOptionsDto } from '../../ingress/access.dto';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsBoolean,
@@ -9,7 +10,7 @@ import {
 } from 'class-validator';
 import { DNS_LABEL_PATTERN } from '../../ingress/subdomain.util';
 
-export class UpdateSnapshotDto {
+export class UpdateSnapshotDto extends LinkOptionsDto {
   @ApiPropertyOptional({
     description:
       'Subdomain to serve this snapshot under, e.g. "my-app" for ' +

@@ -1,3 +1,5 @@
+import { SandboxLinkAccess } from '../LinkAccess';
+import { IngressLink } from '../IngressLink';
 import { useMemo, useState } from 'react';
 import {
   Button,
@@ -18,7 +20,7 @@ import {
   faStop,
   faTerminal,
   faTrash,
-  faUpRightFromSquare,
+
 } from '@fortawesome/free-solid-svg-icons';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -212,20 +214,10 @@ const SandboxesPage: React.FC = () => {
               </Tooltip>
             )}
             {row.publicUrl && row.status === 'running' && (
-              <Tooltip title={`Public URL → forwards to :${row.exposedHttpPort ?? 80} inside the sandbox`}>
-                <a
-                  href={row.publicUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style={{ marginLeft: 6, fontSize: 11 }}
-                >
-                  <FontAwesomeIcon
-                    icon={faUpRightFromSquare}
-                    style={{ marginRight: 4 }}
-                  />
-                  {row.publicUrl.replace(/^https?:\/\//, '')}
-                </a>
-              </Tooltip>
+              <div>
+                <IngressLink resource="sandboxes" id={row.sandboxId} url={row.publicUrl} signed={row.publicUrlRequiresToken} />
+                <SandboxLinkAccess sandbox={row} />
+              </div>
             )}
             {row.browserEnabled && <Tag color="blue">Browser enabled</Tag>}
             {row.bindingId && (

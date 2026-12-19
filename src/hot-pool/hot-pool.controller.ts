@@ -1,3 +1,4 @@
+import { LinkPolicyService } from '../ingress/link-policy.service';
 import { Body, Controller, Get, Post, Put } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { HotPoolService } from './hot-pool.service';
@@ -7,7 +8,10 @@ import { ClaimHotDto } from './dto/claim-hot.dto';
 @ApiTags('Hot Pool')
 @Controller('hot-pool')
 export class HotPoolController {
-  constructor(private readonly hotPool: HotPoolService) {}
+  constructor(
+    private readonly hotPool: HotPoolService,
+    private readonly policy: LinkPolicyService,
+  ) {}
 
   @Get('status')
   @ApiOperation({
@@ -31,8 +35,10 @@ export class HotPoolController {
       'Claim a pre-warmed sandbox from the pool. Returns the sandbox ' +
       'document ready to receive commands; refills the slot in the background.',
   })
-  claim(@Body() dto: ClaimHotDto) {
-    return this.hotPool.claim(dto ?? {});
+  async claim(@Body() dto: ClaimHotDto) {
+    const sandbox = await this.hotPool.claim(dto ?? {});
+    const [access] = await this.policy.forSandboxes([sandbox]);
+    return { ...sandbox.toJSON(), ...access };
   }
 
   @Post('reconcile')

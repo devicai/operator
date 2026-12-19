@@ -1,3 +1,4 @@
+import { LINK_MODES, LinkMode } from '../ingress/access-policy';
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Document } from 'mongoose';
 import { ApiProperty } from '@nestjs/swagger';
@@ -16,6 +17,9 @@ export enum SandboxStatus {
 
 @Schema({ timestamps: true, collection: 'sandboxes' })
 export class Sandbox {
+  @Prop({ type: String, enum: [...LINK_MODES], default: 'inherit' })
+  ingressAccess?: LinkMode;
+
   @ApiProperty({ default: false })
   @Prop({ default: false })
   browserEnabled?: boolean;

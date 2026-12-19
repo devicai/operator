@@ -1,5 +1,12 @@
+import { LinkPolicyService } from '../ingress/link-policy.service';
+import { UpdateLinkDto } from '../ingress/access.dto';
+import type { SandboxDocument } from '../schemas/sandbox.schema';
+import { IngressService } from '../ingress/ingress.service';
 import {
   Controller,
+  Patch,
+  ConflictException,
+  Header,
   Get,
   Post,
   Delete,
@@ -40,7 +47,16 @@ function parseBoolQuery(value?: string): boolean | undefined {
 @ApiTags('Sandboxes')
 @Controller('sandboxes')
 export class SandboxesController {
-  constructor(private readonly service: SandboxesService) {}
+  constructor(
+    private readonly service: SandboxesService,
+    private readonly ingress: IngressService,
+    private readonly policy: LinkPolicyService,
+  ) {}
+
+  private async withAccess(doc: SandboxDocument) {
+    const [access] = await this.policy.forSandboxes([doc]);
+    return { ...doc.toJSON(), ...access };
+  }
 
   @Get()
   @ApiOperation({
@@ -75,7 +91,7 @@ export class SandboxesController {
   })
   @ApiQuery({ name: 'browserEnabled', required: false, type: Boolean })
   @ApiQuery({ name: 'sortBy', required: false, enum: ['activity', 'created'] })
-  findAll(
+  async findAll(
     @Req() req: any,
     @Query('limit') limit?: number,
     @Query('offset') offset?: number,
@@ -86,7 +102,7 @@ export class SandboxesController {
     @Query('sortBy') sortBy?: 'activity' | 'created',
     @Query('browserEnabled') browserEnabled?: string,
   ) {
-    return this.service.findAll(req.extensionScope ?? {}, {
+    const page = await this.service.findAll(req.extensionScope ?? {}, {
       limit: limit ? Number(limit) : undefined,
       offset: offset ? Number(offset) : undefined,
       status,
@@ -96,18 +112,44 @@ export class SandboxesController {
       browserEnabled: parseBoolQuery(browserEnabled),
       sortBy: sortBy === 'created' ? 'created' : 'activity',
     });
+    const policies = await this.policy.forSandboxes(page.data);
+    return {
+      ...page,
+      data: page.data.map((doc, index) => ({
+        ...(typeof doc.toJSON === 'function' ? doc.toJSON() : doc),
+        ...policies[index],
+      })),
+    };
   }
 
   @Get('by-binding/:bindingId')
   @ApiOperation({ summary: 'Get sandbox by binding ID' })
-  findByBinding(@Param('bindingId') bindingId: string, @Req() req: any) {
-    return this.service.findByBinding(bindingId, req.extensionScope ?? {});
+  async findByBinding(@Param('bindingId') bindingId: string, @Req() req: any) {
+    const box = await this.service.findByBinding(bindingId, req.extensionScope ?? {});
+    return box && this.withAccess(box);
+  }
+
+  @Patch(':id/ingress')
+  @ApiOperation({ summary: 'Set link access for a running sandbox' })
+  async updateIngress(@Param('id') id: string, @Body() dto: UpdateLinkDto, @Req() req: any) {
+    const box = await this.service.updateIngress(id, dto.ingressAccess, req.extensionScope ?? {});
+    return this.withAccess(box);
+  }
+
+  @Post(':id/signed-url')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Issue a temporary HTTPS link for this sandbox' })
+  async signedUrl(@Param('id') id: string, @Req() req: any) {
+    const doc = await this.service.findById(id, req.extensionScope ?? {});
+    const [policy] = await this.policy.forSandboxes([doc]);
+    if (!policy.publicUrlRequiresToken) throw new ConflictException('This sandbox is public');
+    return this.ingress.signSandbox(doc);
   }
 
   @Get(':id')
   @ApiOperation({ summary: 'Get sandbox by ID' })
-  findById(@Param('id') id: string, @Req() req: any) {
-    return this.service.findById(id, req.extensionScope ?? {});
+  async findById(@Param('id') id: string, @Req() req: any) {
+    return this.withAccess(await this.service.findById(id, req.extensionScope ?? {}));
   }
 
   @Get(':id/status')
@@ -121,14 +163,14 @@ export class SandboxesController {
     summary:
       'Resume a preserved disk as an independent sandbox; create a new snapshot to retain its changes',
   })
-  recover(@Param('id') id: string, @Req() req: any) {
-    return this.service.recover(id, req.extensionScope ?? {});
+  async recover(@Param('id') id: string, @Req() req: any) {
+    return this.withAccess(await this.service.recover(id, req.extensionScope ?? {}));
   }
 
   @Post()
   @ApiOperation({ summary: 'Create sandbox' })
-  create(@Body() dto: CreateSandboxDto, @Req() req: any) {
-    return this.service.create(dto, req.extensionScope ?? {});
+  async create(@Body() dto: CreateSandboxDto, @Req() req: any) {
+    return this.withAccess(await this.service.create(dto, req.extensionScope ?? {}));
   }
 
   @Post('by-binding/:bindingId/command')
@@ -231,12 +273,12 @@ export class SandboxesController {
 
   @Post(':id/extend-ttl')
   @ApiOperation({ summary: 'Extend sandbox TTL' })
-  extendTtl(
+  async extendTtl(
     @Param('id') id: string,
     @Body('additionalSeconds') additionalSeconds: number,
     @Req() req: any,
   ) {
-    return this.service.extendTtl(id, additionalSeconds, req.extensionScope ?? {});
+    return this.withAccess(await this.service.extendTtl(id, additionalSeconds, req.extensionScope ?? {}));
   }
 
   @Get(':id/files/list')

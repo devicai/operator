@@ -17,6 +17,16 @@ export class SnapshotRepository extends BaseRepository<SnapshotDocument> {
     super(snapshotModel, 'Snapshot', extensions);
   }
 
+  /** Internal, read-only policy projection. Never load credentials or payloads into the proxy. */
+  async linkSettings(ids: string[]) {
+    if (!ids.length) return [];
+    return this.snapshotModel
+      .find({ snapshotId: { $in: [...new Set(ids)] } })
+      .select({ slug: 1, ownerSandboxId: 1, snapshotId: 1, ingressAccess: 1 })
+      .lean()
+      .exec();
+  }
+
   async findBySandboxId(
     sandboxId: string,
     scope: ExtensionScope,

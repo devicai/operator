@@ -1,3 +1,5 @@
+import { LinkAccessField } from '../LinkAccess';
+import { IngressLink } from '../IngressLink';
 import { useState } from 'react';
 import {
   Button,
@@ -77,6 +79,7 @@ const SnapshotsPage: React.FC = () => {
     setSelectedSnapshot(snapshot);
     setModalMode(mode);
     form.setFieldsValue({
+      ingressAccess: 'inherit',
       ttlSeconds: 1800,
       cpus: snapshot.cpus,
       memoryMib: snapshot.memoryMib,
@@ -116,7 +119,13 @@ const SnapshotsPage: React.FC = () => {
       const values = await form.validateFields();
       await restoreSnapshot.mutateAsync({
         id: selectedSnapshot.snapshotId,
-        dto: { ...values, linked: modalMode === 'restore' },
+        dto: {
+          ...values,
+          linked: modalMode === 'restore',
+          ingressAccess: modalMode === 'restore' && selectedSnapshot.ownerSandboxId
+            ? undefined
+            : values.ingressAccess,
+        },
       });
       message.success(
         modalMode === 'restore'
@@ -180,19 +189,9 @@ const SnapshotsPage: React.FC = () => {
         if (!row.publicUrl) {
           return <span style={{ fontSize: 11, opacity: 0.5 }}>-</span>;
         }
-        const host = row.publicUrl.replace(/^https?:\/\//, '');
         return (
           <div>
-            <Tooltip title={row.publicUrl}>
-              <a
-                href={row.publicUrl}
-                target="_blank"
-                rel="noreferrer"
-                style={{ fontSize: 11 }}
-              >
-                {host}
-              </a>
-            </Tooltip>
+            <IngressLink resource="snapshots" id={row.snapshotId} url={row.publicUrl} signed={row.publicUrlRequiresToken} />
             <div style={{ marginTop: 2 }}>
               {row.autoRestart === false ? (
                 <Tag color="default" style={{ fontSize: 10 }}>
@@ -433,13 +432,11 @@ const SnapshotsPage: React.FC = () => {
                   <span style={{ fontSize: 12 }}>
                     After restoring, this runs:{' '}
                     <code style={{ fontSize: 11 }}>{selectedSnapshot.startCommand}</code>
-                    {selectedSnapshot.publicUrl && (
+                    {isRestore && selectedSnapshot.publicUrl && (
                       <>
                         {' '}
                         Served at{' '}
-                        <a href={selectedSnapshot.publicUrl} target="_blank" rel="noreferrer">
-                          {selectedSnapshot.publicUrl.replace(/^https?:\/\//, '')}
-                        </a>
+                        <IngressLink resource="snapshots" id={selectedSnapshot.snapshotId} url={selectedSnapshot.publicUrl} signed={selectedSnapshot.publicUrlRequiresToken} />
                         .
                       </>
                     )}
@@ -463,6 +460,14 @@ const SnapshotsPage: React.FC = () => {
           </div>
         )}
         <Form form={form} layout="vertical" size="small">
+          {isRestore && selectedSnapshot?.ownerSandboxId ? (
+            <Text type="secondary">
+              Reconnecting keeps the running sandbox’s {selectedSnapshot.publicUrlRequiresToken ? 'signed' : 'public'} link.
+              Edit its access in Sandboxes.
+            </Text>
+          ) : (
+            <LinkAccessField snapshot />
+          )}
           <Form.Item label="TTL (seconds)" name="ttlSeconds">
             <InputNumber min={60} max={7200} style={{ width: '100%' }} />
           </Form.Item>

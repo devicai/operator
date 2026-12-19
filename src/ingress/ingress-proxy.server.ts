@@ -1,3 +1,7 @@
+import { IngressService } from './ingress.service';
+import { LinkPolicyService, LinkTarget } from './link-policy.service';
+import { authorize, Grant, matchesRoute } from './signed-access';
+import { isValidDnsLabel } from './subdomain.util';
 import {
   Inject,
   Injectable,
@@ -55,7 +59,8 @@ function isUnreachable(err: NodeJS.ErrnoException): boolean {
  *   2. Strip the configured wildcard domain to obtain the subdomain label.
  *   3. Read `sandbox:ingress:<subdomain>` from Redis to get the upstream
  *      `host:port` (the runtime provider populated this on publish).
- *   4. Forward the HTTP request (or WebSocket upgrade) to that upstream.
+ *   4. Resolve the current link policy and authorize before forwarding,
+ *      polling startup status, or waking a dormant snapshot.
  */
 @Injectable()
 export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
@@ -66,6 +71,8 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     @Inject(CONFIG) private readonly config: ModuleConfig,
     private readonly registry: IngressRegistry,
     private readonly wakeup: SandboxWakeupService,
+    private readonly policy: LinkPolicyService,
+    private readonly ingress: IngressService,
     // Optional so the proxy still runs where no repository is wired; without it
     // a route is simply trusted, which is the conservative half of the choice.
     @Optional() private readonly sandboxRepo?: SandboxRepository,
@@ -79,7 +86,7 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     const server = http.createServer((req, res) => {
       this.handleRequest(req, res, resolved).catch((err) => {
         this.logger.warn(
-          `Unhandled proxy error for ${req.headers.host}${req.url}: ${(err as Error).message}`,
+          `Unhandled proxy error for ${req.headers.host}: ${(err as Error).message}`,
         );
         if (!res.headersSent) {
           res.statusCode = 502;
@@ -92,7 +99,7 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     server.on('upgrade', (req, socket, head) => {
       this.handleUpgrade(req, socket, head, resolved).catch((err) => {
         this.logger.warn(
-          `Upgrade failed for ${req.headers.host}${req.url}: ${(err as Error).message}`,
+          `Upgrade failed for ${req.headers.host}: ${(err as Error).message}`,
         );
         try {
           socket.destroy();
@@ -124,7 +131,9 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
 
   // --- Internals --------------------------------------------------------
 
-  private resolved(cfg: IngressConfig): Required<
+  private resolved(
+    cfg: IngressConfig,
+  ): Required<
     Pick<
       IngressConfig,
       | 'wildcardDomain'
@@ -154,23 +163,51 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     const suffix = `.${wildcardDomain.toLowerCase()}`;
     if (!host.endsWith(suffix)) return null;
     const label = host.slice(0, -suffix.length);
-    if (!label || label.includes('/')) return null;
+    if (!isValidDnsLabel(label)) return null;
     return label;
   }
 
-  private async resolveUpstream(
-    req: http.IncomingMessage,
-    wildcardDomain: string,
-  ): Promise<{ host: string; port: number; sandboxId: string } | null> {
-    const subdomain = this.extractSubdomain(req.headers.host, wildcardDomain);
-    if (!subdomain) return null;
-    const entry = await this.registry.lookup(subdomain);
-    if (!entry) return null;
-    return {
-      host: entry.upstreamHost,
-      port: entry.upstreamPort,
-      sandboxId: entry.sandboxId,
-    };
+  private async target(label: string): Promise<LinkTarget> {
+    const cached = await this.registry.lookup(label);
+    const target = await this.policy.resolve(label, cached);
+    if (cached && target.stale) {
+      // Only remove the stale route if it still belongs to the same sandbox.
+      await this.registry.unpublish(label, cached.sandboxId);
+    }
+    return target;
+  }
+
+  private checkAccess(req: http.IncomingMessage, label: string, target: LinkTarget): Grant | false | undefined {
+    // A cookie or old signed link can still arrive after a policy change.
+    // Always consume Operator credentials, even when the new route is public.
+    if (!/^\/(?![\/\\])/.test(req.url ?? '/')) return false;
+    const grant = authorize(req, this.config.ingress!, label);
+    delete req.headers['x-original-url'];
+    delete req.headers['x-original-uri'];
+    delete req.headers['x-forwarded-uri'];
+    delete req.headers['x-rewrite-url'];
+    if (target.access === 'public') return undefined;
+    delete req.headers.referer;
+    if (!grant) return false;
+    const valid = target.entry
+      ? matchesRoute(grant, target.entry)
+      : (target.snapshotId && grant.subject === 'snap-' + target.snapshotId) ||
+        (target.repairOwnerId && grant.subject === 'box-' + target.repairOwnerId);
+    return valid ? grant : false;
+  }
+
+  /** Repair an evicted route only after authorization. Never turn a
+   * session-specific grant or public override into a new snapshot start. */
+  private async repair(label: string, target: LinkTarget, grant?: Grant) {
+    if (!target.snapshotId || !target.repairOwnerId) return target;
+    await this.ingress.republishSnapshot(target.snapshotId);
+    const fresh = await this.target(label);
+    if (
+      !fresh.entry || fresh.entry.sandboxId !== target.repairOwnerId ||
+      fresh.snapshotId !== target.snapshotId ||
+      (fresh.access === 'signed' && (!grant || !matchesRoute(grant, fresh.entry)))
+    ) return null;
+    return fresh;
   }
 
   private async handleRequest(
@@ -178,9 +215,36 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     res: http.ServerResponse,
     cfg: ReturnType<IngressProxyServer['resolved']>,
   ): Promise<void> {
-    const subdomain = this.extractSubdomain(req.headers.host, cfg.wildcardDomain);
+    const subdomain = this.extractSubdomain(
+      req.headers.host,
+      cfg.wildcardDomain,
+    );
     if (!subdomain) {
       this.sendHtml(req, res, 404, notFoundPage(), 'Sandbox not found');
+      return;
+    }
+
+    const target = await this.target(subdomain);
+    const grant = this.checkAccess(req, subdomain, target);
+    if (grant === false) {
+      res.writeHead(403, { 'Cache-Control': 'no-store' }).end('Forbidden');
+      return;
+    }
+    if (grant) {
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (grant.cookie && (req.method === 'GET' || req.method === 'HEAD')) {
+        // Keep the bearer out of the application, HTML, and subsequent requests.
+        res
+          .writeHead(303, { Location: req.url!, 'Set-Cookie': grant.cookie })
+          .end();
+        return;
+      }
+    }
+
+    const route = await this.repair(subdomain, target, grant);
+    if (!route) {
+      res.writeHead(503, { 'Cache-Control': 'no-store', 'Retry-After': '1' }).end('Service unavailable');
       return;
     }
 
@@ -188,13 +252,13 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     // before the upstream lookup so it keeps answering while nothing is
     // running — which is precisely when it is needed.
     if (this.isStatusRequest(req)) {
-      await this.sendStatus(res, subdomain);
+      await this.sendStatus(res, subdomain, grant);
       return;
     }
 
-    const entry = await this.registry.lookup(subdomain).catch(() => null);
+    const entry = route.entry;
     if (!entry) {
-      await this.serveDormant(req, res, subdomain);
+      await this.serveDormant(req, res, subdomain, grant);
       return;
     }
     const upstream = {
@@ -233,6 +297,10 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
         timeout: cfg.upstreamTimeoutMs,
       },
       (proxyRes) => {
+        if (grant) {
+          proxyRes.headers['cache-control'] = 'private, no-store';
+          proxyRes.headers['referrer-policy'] = 'no-referrer';
+        }
         res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
         proxyRes.pipe(res);
       },
@@ -272,7 +340,13 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
       // — a route that outlived what it pointed at — or it is alive and simply
       // has no service listening. Only the first is the route's fault.
       if (isUnreachable(err)) {
-        void this.handleUnreachable(req, res, subdomain, upstream.sandboxId);
+        void this.handleUnreachable(
+          req,
+          res,
+          subdomain,
+          upstream.sandboxId,
+          grant,
+        );
         return;
       }
 
@@ -304,6 +378,7 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     res: http.ServerResponse,
     subdomain: string,
     sandboxId: string,
+    grant?: Grant,
   ): Promise<void> {
     try {
       if (await this.isSandboxAlive(sandboxId)) {
@@ -323,8 +398,10 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(
         `Dropping route ${subdomain} → sandbox ${sandboxId}: upstream unreachable`,
       );
-      await this.registry.unpublish(subdomain).catch(() => undefined);
-      await this.serveDormant(req, res, subdomain);
+      await this.registry
+        .unpublish(subdomain, sandboxId)
+        .catch(() => undefined);
+      await this.serveDormant(req, res, subdomain, grant);
     } catch (err) {
       this.logger.warn(
         `Could not serve ${subdomain} after an unreachable upstream: ${(err as Error).message}`,
@@ -362,9 +439,10 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
   private async sendStatus(
     res: http.ServerResponse,
     subdomain: string,
+    grant?: Grant,
   ): Promise<void> {
     const status = await this.wakeup
-      .status(subdomain)
+      .status(subdomain, grant)
       .catch(() => ({ state: 'starting' as const }));
     const body = JSON.stringify(status);
     res.statusCode = 200;
@@ -381,8 +459,9 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     subdomain: string,
+    grant?: Grant,
   ): Promise<void> {
-    const outcome = await this.wakeup.wake(subdomain).catch((err) => {
+    const outcome = await this.wakeup.wake(subdomain, grant).catch((err) => {
       this.logger.warn(
         `Wake-up failed for ${subdomain}: ${(err as Error).message}`,
       );
@@ -403,7 +482,7 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
       case 'waking':
       case 'already-waking': {
         const state = await this.wakeup
-          .status(subdomain)
+          .status(subdomain, grant)
           .catch(() => ({ state: 'starting' as const }));
         if (state.state === 'ready') {
           // It came up between the lookup and now. Send the visitor round again
@@ -472,25 +551,40 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     head: Buffer,
     cfg: ReturnType<IngressProxyServer['resolved']>,
   ): Promise<void> {
-    const upstream = await this.resolveUpstream(req, cfg.wildcardDomain);
+    const label = this.extractSubdomain(req.headers.host, cfg.wildcardDomain);
+    const target = label ? await this.target(label) : undefined;
+    const grant = label && target ? this.checkAccess(req, label, target) : false;
+    if (
+      !label ||
+      grant === false ||
+      req.headers.upgrade?.toLowerCase() !== 'websocket'
+    ) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      return;
+    }
+    const upstream = target && (await this.repair(label, target, grant))?.entry;
     if (!upstream) {
       clientSocket.write('HTTP/1.1 404 Not Found\r\n\r\n');
       clientSocket.destroy();
       return;
     }
 
-    const upstreamSocket = net.connect(upstream.port, upstream.host, () => {
-      const headerLines = [
-        `${req.method} ${req.url} HTTP/${req.httpVersion}`,
-        ...this.serializeHeaders(req.headers),
-        '',
-        '',
-      ];
-      upstreamSocket.write(headerLines.join('\r\n'));
-      if (head && head.length > 0) upstreamSocket.write(head);
-      upstreamSocket.pipe(clientSocket);
-      clientSocket.pipe(upstreamSocket);
-    });
+    const upstreamSocket = net.connect(
+      upstream.upstreamPort,
+      upstream.upstreamHost,
+      () => {
+        const headerLines = [
+          `${req.method} ${req.url} HTTP/${req.httpVersion}`,
+          ...this.serializeHeaders(req.headers),
+          '',
+          '',
+        ];
+        upstreamSocket.write(headerLines.join('\r\n'));
+        if (head && head.length > 0) upstreamSocket.write(head);
+        upstreamSocket.pipe(clientSocket);
+        clientSocket.pipe(upstreamSocket);
+      },
+    );
 
     const closeBoth = () => {
       try {
@@ -500,6 +594,15 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
         clientSocket.destroy();
       } catch {}
     };
+    if (grant) {
+      const expiry = setTimeout(
+        closeBoth,
+        Math.max(0, grant.expires * 1000 - Date.now()),
+      );
+      clientSocket.once('close', () => clearTimeout(expiry));
+    }
+    upstreamSocket.on('close', closeBoth);
+    clientSocket.on('close', closeBoth);
     upstreamSocket.on('error', closeBoth);
     clientSocket.on('error', closeBoth);
   }

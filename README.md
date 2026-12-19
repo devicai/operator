@@ -319,6 +319,8 @@ Live values are exposed via `GET /api/v1/usage` (see [Usage](#usage) below). The
 | POST | `/api/v1/sandboxes` | Create sandbox |
 | GET | `/api/v1/sandboxes` | List sandboxes (with status filter) |
 | GET | `/api/v1/sandboxes/:id` | Get sandbox |
+| PATCH | `/api/v1/sandboxes/:id/ingress` | Change [link access](#signed-sandbox-links) for a running sandbox |
+| POST | `/api/v1/sandboxes/:id/signed-url` | Issue a temporary link for this session |
 | GET | `/api/v1/sandboxes/:id/status` | Get status with remaining TTL |
 | GET | `/api/v1/sandboxes/by-binding/:bindingId` | Get sandbox by binding ID |
 | POST | `/api/v1/sandboxes/:id/command` | Execute command |
@@ -337,7 +339,8 @@ Live values are exposed via `GET /api/v1/usage` (see [Usage](#usage) below). The
 | GET | `/api/v1/snapshots` | List snapshots (filter by `sandboxId`) |
 | GET | `/api/v1/snapshots/:id` | Get snapshot |
 | POST | `/api/v1/snapshots/:id/restore` | Restore sandbox from snapshot |
-| PATCH | `/api/v1/snapshots/:id` | Set the public subdomain (`slug`), `autoRestart` and `startCommand` |
+| PATCH | `/api/v1/snapshots/:id` | Set `slug`, `ingressAccess`, `autoRestart` and `startCommand` |
+| POST | `/api/v1/snapshots/:id/signed-url` | Issue a temporary [snapshot link](#signed-sandbox-links) |
 | DELETE | `/api/v1/snapshots/:id` | Delete snapshot |
 
 #### Snapshot Restore Modes
@@ -486,6 +489,98 @@ They can overlap: a session started through a caller that also runs an init
 script will run both, and if each starts the same server the second one hits
 `Address already in use`. Keep the service start in `startCommand` and leave
 preparation to `initScript`.
+
+#### Signed sandbox links
+
+An upgrade keeps existing links **public**. With ingress enabled, the most
+specific explicit setting wins. Use `inherit` to remove a resource override.
+
+| Setting | Accepted values | Default |
+| --- | --- | --- |
+| Running sandbox or restore request, `ingressAccess` | `inherit`, `public`, `signed` | Inherit from its source snapshot, otherwise Operator |
+| Snapshot, `ingressAccess` | `inherit`, `public`, `signed` | Inherit from Operator |
+| Operator, `ingress.access` | `public`, `signed` | `public` |
+
+For a gradual rollout, enable API key authentication and configure an
+independent random secret of at least 32 bytes. Keep the existing wildcard
+domain and TLS termination. Disable Docker host port publishing and restrict
+the proxy listener to the TLS terminator. All replicas must share the same
+settings. Apply the configuration to all of them before requiring tokens.
+
+```yaml
+auth:
+  enabled: true
+  strategy: api-key
+  apiKeys:
+    - name: backend
+      key: ${SANDBOX_API_KEY}
+
+ingress:
+  enabled: true
+  wildcardDomain: sandbox.example.com
+  publicScheme: https
+  access: public
+  signingSecret: ${OPERATOR_INGRESS_SIGNING_SECRET}
+  tokenTtlSeconds: 300
+```
+
+With this configuration, only resources set to `signed` require a grant.
+Set `access: signed` to protect inherited links by default. Explicit `public`
+overrides still work. Leave `signingSecret` out entirely on public-only
+installations. Operator rejects requests to set `signed` without signing
+configured. The lifetime can range from 1 to 3600 seconds.
+
+Use **Link access** in the console or send an authenticated request to the
+management API. The following example protects a snapshot and obtains a
+temporary link for its next visit. Pass the API key only to the backend.
+
+```http
+PATCH /api/v1/snapshots/{snapshotId}
+Content-Type: application/json
+X-API-Key: <backend API key>
+
+{"ingressAccess":"signed"}
+```
+
+```http
+POST /api/v1/snapshots/{snapshotId}/signed-url
+X-API-Key: <backend API key>
+```
+
+- The response contains `url` and `expiresAt`. A snapshot link can start
+  a dormant snapshot when auto-restart is enabled. A sandbox link from
+  `POST /api/v1/sandboxes/{sandboxId}/signed-url` only works for that running
+  instance. Issuing a signed link for a public route returns 409.
+- Set `ingressAccess` on create, snapshot import, restore or hot pool claim.
+  A new snapshot is an independent resource. The console preselects `signed`
+  when capturing a protected sandbox. API callers should specify `signed`
+  explicitly to retain that protection under a public default.
+- Change a running sandbox with `PATCH /api/v1/sandboxes/{sandboxId}/ingress`
+  and the same JSON body. A restore that reattaches to an existing owner
+  preserves its override. A conflicting explicit setting returns 409.
+  Stopping the owner ends its override. Forks and claimed pool instances
+  inherit from their source but have independent URLs. With signing enabled,
+  an inherited fork whose source has been deleted requires a signed link.
+- List and detail responses include `ingressAccess`, `effectiveIngressAccess`
+  and `publicUrlRequiresToken`. Check the effective setting after a change.
+  A running owner with its own override determines access to the shared URL.
+  The stable `publicUrl` never contains a credential.
+
+Operator checks the current policy in MongoDB on each HTTP request and
+WebSocket handshake, including status polling and wake-up. A missing or
+invalid grant on a protected route returns 403 before startup. The first
+browser GET exchanges `operator_token` for a Secure, HttpOnly, SameSite=Lax
+host cookie and redirects to the clean URL. Both the token and the cookie
+are reserved and stripped before proxying. Exclude query strings and cookies
+from edge logs and disable shared caching for the wildcard domain.
+
+Treat the link as a bearer credential. Anyone holding it can reuse it until
+expiry. A policy change applies to new requests and handshakes. Existing
+connections stay open, with signed WebSockets closed at grant expiry.
+Changing a route to public and back does not revoke unexpired grants.
+Rotate the signing secret across all replicas to invalidate issued grants
+on subsequent requests. Management API and terminal authentication remain
+separate from link access.
 
 #### Snapshot Image Cache
 

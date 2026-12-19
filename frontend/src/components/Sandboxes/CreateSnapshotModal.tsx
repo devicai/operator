@@ -1,3 +1,4 @@
+import { LinkAccessField } from '../LinkAccess';
 import { useEffect } from 'react';
 import { Form, Input, Modal, Typography, message } from 'antd';
 import { useCreateSnapshot } from '../../hooks/useSnapshots';
@@ -27,6 +28,7 @@ const CreateSnapshotModal: React.FC<Props> = ({ sandbox, onClose }) => {
     if (sandbox) {
       form.setFieldsValue({
         name: defaultSnapshotName(sandbox.name),
+        ingressAccess: sandbox.publicUrlRequiresToken ? 'signed' : 'inherit',
         description: '',
       });
     }
@@ -38,6 +40,7 @@ const CreateSnapshotModal: React.FC<Props> = ({ sandbox, onClose }) => {
       const values = await form.validateFields();
       await createSnapshot.mutateAsync({
         sandboxId: sandbox.sandboxId,
+        ingressAccess: values.ingressAccess,
         name: values.name?.trim() || undefined,
         description: values.description?.trim() || undefined,
       });
@@ -81,6 +84,7 @@ const CreateSnapshotModal: React.FC<Props> = ({ sandbox, onClose }) => {
             <Form.Item name="description" label="Description (optional)">
               <Input.TextArea rows={2} placeholder="What's in this snapshot?" />
             </Form.Item>
+            <LinkAccessField />
           </Form>
         </>
       )}

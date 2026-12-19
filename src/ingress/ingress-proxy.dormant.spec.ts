@@ -1,3 +1,5 @@
+import { IngressService } from './ingress.service';
+import { LinkPolicyService } from './link-policy.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import * as http from 'http';
 import { AddressInfo } from 'net';
@@ -54,6 +56,10 @@ describe('IngressProxyServer — dormant subdomains', () => {
     const moduleRef: TestingModule = await Test.createTestingModule({
       providers: [
         IngressProxyServer,
+        { provide: IngressService, useValue: {} },
+        { provide: LinkPolicyService, useValue: {
+          resolve: async (_: string, entry: unknown) => ({ access: 'public', entry }),
+        } },
         { provide: CONFIG, useValue: config },
         { provide: IngressRegistry, useValue: registry },
         { provide: SandboxWakeupService, useValue: wakeup },
@@ -233,8 +239,8 @@ describe('IngressProxyServer — dormant subdomains', () => {
 
       const res = await get('/', BROWSER);
 
-      expect(registry.unpublish).toHaveBeenCalledWith('my-app');
-      expect(wakeup.wake).toHaveBeenCalledWith('my-app');
+      expect(registry.unpublish).toHaveBeenCalledWith('my-app', expect.any(String));
+      expect(wakeup.wake).toHaveBeenCalledWith('my-app', undefined);
       expect(res.status).toBe(503);
       expect(res.body).toContain('Starting this sandbox');
     });
@@ -245,7 +251,7 @@ describe('IngressProxyServer — dormant subdomains', () => {
 
       const res = await get('/', BROWSER);
 
-      expect(registry.unpublish).toHaveBeenCalledWith('my-app');
+      expect(registry.unpublish).toHaveBeenCalledWith('my-app', expect.any(String));
       expect(res.status).toBe(404);
     });
 
@@ -274,7 +280,7 @@ describe('IngressProxyServer — dormant subdomains', () => {
 
       await get('/', BROWSER);
 
-      expect(registry.unpublish).toHaveBeenCalledWith('my-app');
+      expect(registry.unpublish).toHaveBeenCalledWith('my-app', expect.any(String));
     });
   });
 

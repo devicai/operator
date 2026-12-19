@@ -1,5 +1,8 @@
+import { LinkPolicyService } from '../ingress/link-policy.service';
+import type { SnapshotDocument } from '../schemas/snapshot.schema';
 import {
   Controller,
+  Header,
   Get,
   Post,
   Patch,
@@ -10,7 +13,7 @@ import {
   Req,
   Res,
   HttpCode,
-  Optional,
+  ConflictException,
   StreamableFile,
   UseInterceptors,
   UploadedFile,
@@ -34,7 +37,8 @@ import { uploadLimits } from '../config/upload-limits';
 export class SnapshotsController {
   constructor(
     private readonly service: SnapshotsService,
-    @Optional() private readonly ingress?: IngressService,
+    private readonly ingress: IngressService,
+    private readonly policy: LinkPolicyService,
   ) {}
 
   @Get()
@@ -50,7 +54,14 @@ export class SnapshotsController {
       offset: offset ? Number(offset) : undefined,
       sandboxId,
     });
-    return { ...page, data: (page.data ?? []).map((d) => this.withPublicUrl(d)) };
+    const policies = await this.policy.forSnapshots(page.data);
+    return {
+      ...page,
+      data: page.data.map((doc, i) => ({
+        ...this.withPublicUrl(doc),
+        ...policies[i],
+      })),
+    };
   }
 
   @Post('import')
@@ -67,18 +78,28 @@ export class SnapshotsController {
       limits: { fileSize: uploadLimits().maxSnapshotZipMb * 1024 * 1024 },
     }),
   )
-  importFromZip(
+  async importFromZip(
     @UploadedFile() file: Express.Multer.File,
     @Body() dto: ImportSnapshotDto,
     @Req() req: any,
   ) {
-    return this.service.importFromZip(file, dto, req.extensionScope ?? {});
+    return this.withAccess(await this.service.importFromZip(file, dto, req.extensionScope ?? {}));
+  }
+
+  @Post(':id/signed-url')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Issue a temporary HTTPS link for this snapshot' })
+  async signedUrl(@Param('id') id: string, @Req() req: any) {
+    const doc = await this.service.findById(id, req.extensionScope ?? {});
+    const [policy] = await this.policy.forSnapshots([doc]);
+    if (!policy.publicUrlRequiresToken) throw new ConflictException('This snapshot is public');
+    return this.ingress.signSnapshot(doc);
   }
 
   @Get(':id')
   @ApiOperation({ summary: 'Get snapshot by ID' })
   async findById(@Param('id') id: string, @Req() req: any) {
-    return this.withPublicUrl(
+    return this.withAccess(
       await this.service.findById(id, req.extensionScope ?? {}),
     );
   }
@@ -103,8 +124,8 @@ export class SnapshotsController {
 
   @Post()
   @ApiOperation({ summary: 'Create snapshot from running sandbox' })
-  create(@Body() dto: CreateSnapshotDto, @Req() req: any) {
-    return this.service.create(dto, req.extensionScope ?? {});
+  async create(@Body() dto: CreateSnapshotDto, @Req() req: any) {
+    return this.withAccess(await this.service.create(dto, req.extensionScope ?? {}));
   }
 
   @Post(':id/restore')
@@ -131,17 +152,18 @@ export class SnapshotsController {
       dto,
       req.extensionScope ?? {},
     );
-    return { ...(sandbox as any).toJSON(), attachedToExisting: attached };
+    const [policy] = await this.policy.forSandboxes([sandbox]);
+    return { ...sandbox.toJSON(), ...policy, attachedToExisting: attached };
   }
 
   @Patch(':id')
   @ApiOperation({
-    summary: 'Update a snapshot subdomain, auto-restart and start command',
+    summary: 'Update a snapshot subdomain, link access, auto-restart and start command',
     description:
       'Sets the subdomain this snapshot is served under, whether visiting ' +
       'that URL restores it when nothing is running, and what to run once it ' +
-      'is back. Takes effect on the next publish; a sandbox already serving ' +
-      'this snapshot keeps its current URL. When a start command is given, ' +
+      'is back. Link access changes apply to new requests unless the active ' +
+      'sandbox overrides the snapshot. When a start command is given, ' +
       'the response carries startCommandWarnings: static problems found in it ' +
       'that would otherwise only show up as a 502 on the public URL. They are ' +
       'advisory — the command is saved either way.',
@@ -151,7 +173,7 @@ export class SnapshotsController {
     @Body() dto: UpdateSnapshotDto,
     @Req() req: any,
   ) {
-    const updated = this.withPublicUrl(
+    const updated = await this.withAccess(
       await this.service.update(id, dto, req.extensionScope ?? {}),
     );
     if (dto.startCommand === undefined) return updated;
@@ -167,10 +189,14 @@ export class SnapshotsController {
    * the ingress knows the wildcard domain, and callers should not have to
    * configure it a second time to render a link.
    */
-  private withPublicUrl(doc: any): any {
-    const plain = typeof doc?.toObject === 'function' ? doc.toObject() : doc;
-    const publicUrl = this.ingress?.publicUrlForSnapshot(plain) ?? null;
-    return publicUrl ? { ...plain, publicUrl } : plain;
+  private withPublicUrl(doc: SnapshotDocument) {
+    const publicUrl = this.ingress.publicUrlForSnapshot(doc);
+    return { ...doc.toJSON(), ...(publicUrl && { publicUrl }) };
+  }
+
+  private async withAccess(doc: SnapshotDocument) {
+    const [policy] = await this.policy.forSnapshots([doc]);
+    return { ...this.withPublicUrl(doc), ...policy };
   }
 
   @Delete(':id')

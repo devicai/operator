@@ -305,6 +305,13 @@ ingress:
   enabled: false
   wildcardDomain: sandbox.devic.ai
   publicScheme: https
+  # The default stays public on upgrades. To sign selected links, set a
+  # separate random secret (at least 32 bytes) and enable API-key auth
+  # with a non-default key below. Keep Docker host port publishing off.
+  # Set access to signed to also protect links that have no override.
+  access: public
+  tokenTtlSeconds: 300
+  # signingSecret: ${OPERATOR_INGRESS_SIGNING_SECRET}
   proxyPort: 8080
   proxyHost: 0.0.0.0
   defaultUpstreamPort: 80
@@ -319,7 +326,7 @@ ingress:
   # the snapshot and shows a waiting page until the service answers. Individual
   # snapshots opt out with their own `autoRestart: false` (PATCH /snapshots/:id).
   #
-  # Note: this lets an unauthenticated visitor allocate a sandbox. It is bounded
+  # A public link lets an unauthenticated visitor allocate a sandbox. It is bounded
   # by `resourceLimits` and by the short TTL below, but on a host with guessable
   # subdomains it is worth knowing about.
   autoRestart: true

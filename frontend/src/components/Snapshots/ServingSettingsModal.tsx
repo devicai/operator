@@ -1,3 +1,5 @@
+import { LinkAccessField } from '../LinkAccess';
+import { IngressLink } from '../IngressLink';
 import { useEffect, useState } from 'react';
 import { Alert, Form, Input, Modal, Switch, Typography, message } from 'antd';
 import { useUpdateSnapshot } from '../../hooks/useSnapshots';
@@ -17,7 +19,7 @@ interface Props {
  * Edits how a snapshot is served: the address it answers on, whether visiting
  * that address restores it, and what to run once it is back.
  *
- * These three live on the snapshot rather than on a sandbox because the
+ * These settings live on the snapshot rather than on a sandbox because the
  * snapshot is what survives — a restore mints a new sandbox every time, so a
  * URL can only point at the snapshot behind it.
  */
@@ -30,6 +32,7 @@ const ServingSettingsModal: React.FC<Props> = ({ snapshot, onClose }) => {
     if (!snapshot) return;
     setWarnings([]);
     form.setFieldsValue({
+      ingressAccess: snapshot.ingressAccess ?? 'inherit',
       slug: snapshot.slug ?? '',
       autoRestart: snapshot.autoRestart !== false,
       startCommand: snapshot.startCommand ?? '',
@@ -46,6 +49,7 @@ const ServingSettingsModal: React.FC<Props> = ({ snapshot, onClose }) => {
           // Empty releases the subdomain and falls back to the derived label,
           // so null is the value that means "no slug" — not an empty string.
           slug: values.slug?.trim() ? values.slug.trim().toLowerCase() : null,
+          ingressAccess: values.ingressAccess,
           autoRestart: values.autoRestart,
           startCommand: values.startCommand?.trim() || null,
         },
@@ -86,11 +90,7 @@ const ServingSettingsModal: React.FC<Props> = ({ snapshot, onClose }) => {
           </Text>
           {snapshot.publicUrl && (
             <div style={{ marginTop: 4 }}>
-              <Text copyable={{ text: snapshot.publicUrl }} style={{ fontSize: 12 }}>
-                <a href={snapshot.publicUrl} target="_blank" rel="noreferrer">
-                  {snapshot.publicUrl}
-                </a>
-              </Text>
+              <IngressLink resource="snapshots" id={snapshot.snapshotId} url={snapshot.publicUrl} signed={snapshot.publicUrlRequiresToken} />
             </div>
           )}
         </div>
@@ -134,6 +134,12 @@ const ServingSettingsModal: React.FC<Props> = ({ snapshot, onClose }) => {
         >
           <Input.TextArea rows={2} placeholder="cd /workspace && npm start" />
         </Form.Item>
+        <LinkAccessField />
+        {snapshot?.ownerSandboxId && (
+          <Text type="secondary">
+            A running sandbox can override this setting. Its current link is {snapshot.publicUrlRequiresToken ? 'signed' : 'public'}.
+          </Text>
+        )}
       </Form>
 
       {warnings.length > 0 ? (

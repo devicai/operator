@@ -1,3 +1,4 @@
+import { LINK_MODES, LinkMode } from '../ingress/access-policy';
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Document } from 'mongoose';
 import { ApiProperty } from '@nestjs/swagger';
@@ -46,6 +47,9 @@ export enum SnapshotSaveStage {
 
 @Schema({ timestamps: true, collection: 'snapshots' })
 export class Snapshot {
+  @Prop({ type: String, enum: [...LINK_MODES], default: 'inherit' })
+  ingressAccess?: LinkMode;
+
   @Prop({ default: false })
   browserEnabled?: boolean;
 

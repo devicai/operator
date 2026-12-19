@@ -28,6 +28,7 @@ import {
   ModuleSettingsDocument,
 } from '../schemas/module-settings.schema';
 import { UpdateHotPoolDto } from './dto/update-hot-pool.dto';
+import { checkLinkMode } from '../ingress/access-policy';
 import { ClaimHotDto } from './dto/claim-hot.dto';
 import {
   HotPoolClaimView,
@@ -255,6 +256,7 @@ export class HotPoolService implements OnModuleInit {
     dto: ClaimHotDto,
     terminalOnly = false,
   ): Promise<SandboxDocument> {
+    checkLinkMode(this.config.ingress, dto.ingressAccess);
     if (!this.liveConfig.enabled || !this.liveConfig.snapshotId) {
       throw new BadRequestException(
         'Hot pool is disabled or has no snapshot configured',
@@ -278,6 +280,7 @@ export class HotPoolService implements OnModuleInit {
           ttlSeconds,
           maxTtlSeconds: this.config.defaults.maxTtlSeconds,
           autoExtend: dto.autoExtend,
+          ingressAccess: dto.ingressAccess,
           ...(terminalOnly && { terminalOnly }),
         },
       );

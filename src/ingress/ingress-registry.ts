@@ -4,6 +4,7 @@ import { ModuleConfig } from '../config/config.types';
 import { CONFIG } from '../config/config.loader';
 
 export interface IngressEntry {
+  snapshotId?: string;
   /** Sandbox ID this subdomain belongs to. */
   sandboxId: string;
   /** TCP host the proxy must connect to. */

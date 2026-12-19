@@ -1,3 +1,4 @@
+import { LinkOptionsDto } from '../../ingress/access.dto';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsString, IsOptional } from 'class-validator';
 
@@ -6,7 +7,7 @@ import { IsString, IsOptional } from 'class-validator';
  * becomes a workdir-scope snapshot: on restore its entries land inside the
  * sandbox working directory.
  */
-export class ImportSnapshotDto {
+export class ImportSnapshotDto extends LinkOptionsDto {
   @ApiPropertyOptional({ description: 'Snapshot name' })
   @IsOptional()
   @IsString()
