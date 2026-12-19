@@ -536,6 +536,19 @@ async function until(fn, message) {
     await until(waiting, 'pool did not refill');
     await req('PUT', '/hot-pool/config', { enabled: false });
     await until(async () => !(await waiting()), 'pool did not drain');
+    // The source and a fork from its saved disk retain their isolation.
+    const disconnected = await req('POST', '/sandboxes', {
+      image: testImage, ttlSeconds: 600, networkPolicy: 'deny-all', useHotPool: true,
+    });
+    const isolated = await req('POST', '/snapshots', {
+      sandboxId: disconnected.sandboxId, scope: 'workdir',
+    });
+    const detached = await restore(isolated.snapshotId, false);
+    for (const box of [disconnected, detached]) {
+      assert.equal(box.networkPolicy, 'deny-all');
+      assert.ok(!box.publicUrl);
+      assert.equal(docker('inspect', '--format', '{{.HostConfig.NetworkMode}}', box.name), 'none');
+    }
     // Sweep against the real repository must keep preserved disks.
     await conn.db
       .collection('sandboxes')
@@ -564,6 +577,7 @@ async function until(fn, message) {
         signedLinks: true,
         signedWake: true,
         signedHotClaim: true,
+        isolatedFork: true,
         ownerRouteRepair: true,
         saveVersionCAS: true,
         forkUrls: true,

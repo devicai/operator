@@ -203,6 +203,7 @@ export class IngressService implements OnModuleInit {
    * caller can persist it on the sandbox doc.
    */
   async publish(sandbox: SandboxDocument): Promise<PublishResult | null> {
+    if (sandbox.networkPolicy === 'deny-all') return null;
     if (!this.isEnabled()) return null;
     const cfg = this.requireConfig();
 

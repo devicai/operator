@@ -50,6 +50,9 @@ export class Snapshot {
   @Prop({ type: String, enum: [...LINK_MODES], default: 'inherit' })
   ingressAccess?: LinkMode;
 
+  @Prop({ type: String, enum: ['allow-all', 'deny-all'], default: 'allow-all' })
+  networkPolicy?: 'allow-all' | 'deny-all';
+
   @Prop({ default: false })
   browserEnabled?: boolean;
 

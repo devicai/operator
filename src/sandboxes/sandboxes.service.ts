@@ -88,13 +88,18 @@ export class SandboxesService {
 
   async create(dto: CreateSandboxDto, scope: ExtensionScope): Promise<SandboxDocument> {
     checkLinkMode(this.config.ingress, dto.ingressAccess);
-    if (dto.useHotPool && !dto.browserEnabled && this.hotPool) {
+    const profile = dto.profileId ? await this.profileRepo.findById(dto.profileId, scope) : null;
+    if (dto.profileId && !profile) throw new NotFoundException(`Profile ${dto.profileId} not found`);
+    // A caller may restrict a profile. It cannot grant access the profile denies.
+    const networkPolicy = profile?.networkPolicy === 'deny-all' || dto.networkPolicy === 'deny-all'
+      ? 'deny-all' : 'allow-all';
+    if (dto.useHotPool && !dto.browserEnabled && networkPolicy !== 'deny-all' && this.hotPool) {
       try {
         // The pool serves whatever it pre-warmed, so image/cpu/memory of a
         // profile can't be honored — but its TTL can, and must be: a caller
         // asking for a profile expects the sandbox to live as long as that
         // profile says, not as long as the module default.
-        const ttlSeconds = dto.ttlSeconds ?? (await this.resolveProfileTtl(dto.profileId, scope));
+        const ttlSeconds = dto.ttlSeconds ?? profile?.ttlSeconds;
         const claimed = await this.hotPool.claim({
           bindingId: dto.bindingId,
           ttlSeconds,
@@ -122,13 +127,9 @@ export class SandboxesService {
     let initScript = dto.initScript ?? '';
     let ports = dto.ports ?? {};
     let ttlSeconds = dto.ttlSeconds ?? defaults.defaultTtlSeconds;
-    let networkPolicy = dto.networkPolicy ?? 'allow-all';
     let exposedHttpPort = dto.exposedHttpPort;
 
-    if (dto.profileId) {
-      const profile = await this.profileRepo.findById(dto.profileId, scope);
-      if (!profile) throw new NotFoundException(`Profile ${dto.profileId} not found`);
-
+    if (profile) {
       image = dto.image ?? profile.image ?? image;
       workdir = dto.workdir ?? profile.workdir ?? workdir;
       cpus = dto.cpus ?? profile.cpus ?? cpus;
@@ -137,7 +138,6 @@ export class SandboxesService {
       initScript = dto.initScript ?? profile.initScript ?? initScript;
       ports = { ...(profile.ports ?? {}), ...(dto.ports ?? {}) };
       ttlSeconds = dto.ttlSeconds ?? profile.ttlSeconds ?? ttlSeconds;
-      networkPolicy = dto.networkPolicy ?? profile.networkPolicy ?? networkPolicy;
       exposedHttpPort =
         dto.exposedHttpPort ?? profile.exposedHttpPort ?? exposedHttpPort;
     }
@@ -218,6 +218,7 @@ export class SandboxesService {
         memoryMib,
         browserEnabled: dto.browserEnabled === true,
         envVars,
+        networkPolicy,
         ports,
         ttlSeconds,
         expiresAt,
@@ -241,7 +242,7 @@ export class SandboxesService {
         browserEnabled: dto.browserEnabled === true,
         env: envVars,
         ports,
-        networkPolicy: networkPolicy as 'allow-all' | 'deny-all',
+        networkPolicy,
       });
       await this.registry.register(sandboxId, containerName, ttlSeconds);
 
@@ -286,24 +287,6 @@ export class SandboxesService {
    */
   async syncRegistryTtl(sandboxId: string, ttlSeconds: number): Promise<void> {
     await this.registry.extendTtl(sandboxId, ttlSeconds);
-  }
-
-  /**
-   * TTL configured on a profile, or undefined when there is no profile (or it
-   * carries no TTL) so the caller can fall back to the module default. A
-   * missing profile is not an error here — the regular create path reports it.
-   */
-  private async resolveProfileTtl(
-    profileId: string | undefined,
-    scope: ExtensionScope,
-  ): Promise<number | undefined> {
-    if (!profileId) return undefined;
-    try {
-      const profile = await this.profileRepo.findById(profileId, scope);
-      return profile?.ttlSeconds;
-    } catch {
-      return undefined;
-    }
   }
 
   async findAll(
