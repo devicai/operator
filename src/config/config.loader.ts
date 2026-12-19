@@ -73,6 +73,7 @@ export function loadConfig(configPath?: string): ModuleConfig {
       allowHostPortPublishing: false,
       ...resolved.runtime.docker,
       hardening: {
+        sysboxApplicationMode: false,
         dropAllCaps: true,
         noNewPrivileges: true,
         readOnlyRootfs: false,

@@ -22,6 +22,12 @@ import { CONFIG } from '../config/config.loader';
 import { DockerHardeningConfig, ModuleConfig } from '../config/config.types';
 import { isImageAllowed } from './admission.util';
 import {
+  applicationEnv,
+  checkApplicationContainer,
+  requireApplicationConfig,
+  SysboxProfileError,
+} from './sysbox-profile';
+import {
   buildManifestFindCommand,
   InvalidManifestError,
   diffManifests,
@@ -167,6 +173,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     this.runtime = docker?.runtime ?? 'sysbox-runc';
     this.defaultNetwork = docker?.network ?? 'bridge';
     this.hardening = {
+      sysboxApplicationMode: docker?.hardening?.sysboxApplicationMode ?? false,
       dropAllCaps: docker?.hardening?.dropAllCaps ?? true,
       noNewPrivileges: docker?.hardening?.noNewPrivileges ?? true,
       readOnlyRootfs: docker?.hardening?.readOnlyRootfs ?? false,
@@ -175,6 +182,9 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       runAsUser: docker?.hardening?.runAsUser ?? '',
       pidsLimit: docker?.hardening?.pidsLimit ?? 512,
     };
+    if (this.hardening.sysboxApplicationMode) {
+      requireApplicationConfig(this.runtime, this.hardening);
+    }
     this.imagesPolicy = {
       allowlist: docker?.images?.allowlist ?? [],
       maxSizeBytes: docker?.images?.maxSizeBytes ?? 0,
@@ -221,14 +231,25 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     if (this.apparmorSupported !== null) return;
     try {
       const info = (await this.docker.info()) as { SecurityOptions?: string[] };
+      if (
+        this.hardening.sysboxApplicationMode &&
+        !info.SecurityOptions?.some((o) => /^name=seccomp(,|$)/.test(o))
+      ) {
+        throw new SysboxProfileError('Sysbox application mode requires daemon seccomp support');
+      }
       this.apparmorSupported = (info.SecurityOptions ?? []).some((o) =>
         o.includes('name=apparmor'),
       );
     } catch (err) {
+      if (this.hardening.sysboxApplicationMode) throw err;
       this.logger.warn(
         `Could not query daemon security options: ${(err as Error).message}`,
       );
       this.apparmorSupported = false;
+    }
+    if (this.hardening.sysboxApplicationMode && !this.apparmorSupported) {
+      this.apparmorSupported = null;
+      throw new SysboxProfileError('Sysbox application mode requires daemon AppArmor support');
     }
     const aa = this.hardening.apparmorProfile?.trim();
     if (aa && aa !== 'unconfined' && !this.apparmorSupported) {
@@ -253,10 +274,13 @@ export class DockerRuntimeProvider implements RuntimeProvider {
 
   async create(cfg: RuntimeSandboxConfig): Promise<RuntimeSandbox> {
     await this.ensureDaemonInfo();
+    const requested = Object.entries(cfg.env).map(([k, v]) => `${k}=${v}`);
+    const env = this.hardening.sysboxApplicationMode
+      ? applicationEnv(requested)
+      : requested;
     await this.ensureImage(cfg.image);
     await this.removeIfExists(cfg.name);
 
-    const env = Object.entries(cfg.env).map(([k, v]) => `${k}=${v}`);
     const exposed: Record<string, Record<string, never>> = {};
     const portBindings: Record<
       string,
@@ -340,7 +364,20 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       },
     });
 
-    await container.start();
+    if (this.hardening.sysboxApplicationMode) {
+      try {
+        checkApplicationContainer(await container.inspect(), this.hardening);
+        await container.start();
+      } catch (err) {
+        await container.remove({ force: true, v: true }).catch(() => undefined);
+        if (this.ingressEnabled && cfg.networkPolicy !== 'deny-all') {
+          await this.removeIsolatedNetwork(networkMode);
+        }
+        throw err;
+      }
+    } else {
+      await container.start();
+    }
 
     const sandbox = this.cacheSandbox(cfg.name, container);
     // Make sure the workdir exists. Some images ship without /workspace.
@@ -360,6 +397,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     const fresh = new DockerSandbox(name, container, {
       runtime: this.runtime,
       commandTimeoutMs: this.commandTimeoutMs,
+      sysboxApplicationMode: this.hardening.sysboxApplicationMode,
       getBaseManifest: (image) => this.getBaseManifest(image),
     });
     this.sandboxCache.set(name, fresh);
@@ -396,19 +434,35 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     // GNU find replaces non-ASCII bytes with '?' when stdout is a terminal.
     // The live manifest uses a pipe. Give find the same output mode here,
     // before Docker's TTY collects the log, to preserve identical path bytes.
+    const strict = this.hardening.sysboxApplicationMode;
+    if (strict) await this.ensureDaemonInfo();
     const cmd = `sleep 8; ${buildManifestFindCommand()} | cat`;
     const container = await this.docker.createContainer({
       Image: image,
       Entrypoint: ['sh', '-c'],
       Cmd: [cmd],
       Tty: true, // raw stdout, no stream demuxing needed
-      HostConfig: { Runtime: this.runtime, AutoRemove: false },
+      ...(strict && { Env: applicationEnv([]) }),
+      HostConfig: {
+        Runtime: this.runtime,
+        AutoRemove: false,
+        ...(strict && {
+          NetworkMode: 'none',
+          CapDrop: ['ALL'],
+          SecurityOpt: [
+            'no-new-privileges:true',
+            'apparmor=' + this.hardening.apparmorProfile.trim(),
+          ],
+          PidsLimit: this.hardening.pidsLimit,
+        }),
+      },
       Labels: {
         'devic-sandbox.managed': 'true',
         'devic-sandbox.baseline': 'true',
       },
     });
     try {
+      if (strict) checkApplicationContainer(await container.inspect(), this.hardening);
       await container.start();
       await container.wait();
       const buf = (await container.logs({
@@ -449,11 +503,21 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       throw err;
     }
 
+    const checkProfile = async () => {
+      if (this.hardening.sysboxApplicationMode) {
+        await this.ensureDaemonInfo();
+        checkApplicationContainer(info, this.hardening);
+      }
+    };
     const status = mapStatus(info.State.Status);
     return {
       status,
-      connect: async () => this.cacheSandbox(name, container),
+      connect: async () => {
+        await checkProfile();
+        return this.cacheSandbox(name, container);
+      },
       start: async () => {
+        await checkProfile();
         if (info.State.Status !== 'running') {
           await container.start().catch((err: any) => {
             // Already started is fine.
@@ -1018,6 +1082,7 @@ function detectSelfContainerId(logger: Logger): string | null {
  * base-image manifest for the sysbox diff path.
  */
 interface DockerSandboxContext {
+  sysboxApplicationMode: boolean;
   runtime: string;
   /** Default per-command time budget (ms) for this sandbox's persistent shell. */
   commandTimeoutMs: number;
@@ -1081,8 +1146,11 @@ class DockerSandbox implements RuntimeSandbox {
     )
       throw new Error('ISOLATED_BROWSER_IMAGE_REQUIRED');
     // No executable, environment, filesystem path or UID comes from the caller.
-    const cleanEnv = (details.Config.Env || []).map(
-      (pair) => pair.split('=', 1)[0] + '=',
+    // Sysbox validates its own settings on exec, before env -i clears the
+    // environment for the browser. Only preserve the fixed profile entries.
+    const settings = this.ctx.sysboxApplicationMode ? applicationEnv([]) : [];
+    const cleanEnv = (details.Config.Env || []).map((pair) =>
+      settings.includes(pair) ? pair : pair.split('=', 1)[0] + '=',
     );
     return {
       Env: cleanEnv,
@@ -1242,8 +1310,9 @@ class DockerSandbox implements RuntimeSandbox {
     // the restore; replaying it onto the base image would silently drop
     // everything the snapshot already contained.
     const baseline = await this.declaredBaselineImage();
-    if (baseline) {
-      return this.diffViaBaseManifest(baseline);
+    // Refusing a helper under the application profile must abort the save.
+    if (baseline || this.ctx.sysboxApplicationMode) {
+      return this.diffViaBaseManifest(baseline ?? undefined);
     }
 
     // Under sysbox-runc, `docker diff` is blind to changes in sysbox's

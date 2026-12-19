@@ -93,6 +93,9 @@ runtime:
       maxSizeBytes: 0
 
     hardening:
+      # Opt in on drained Sysbox workers after testing the host and images.
+      # Requires AppArmor, default seccomp, all caps dropped and no new privileges.
+      sysboxApplicationMode: false
       dropAllCaps: true
       noNewPrivileges: true
       readOnlyRootfs: false       # most workloads (apt, npm install) break with this

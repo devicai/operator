@@ -224,6 +224,157 @@ describe('DockerRuntimeProvider', () => {
       } as any;
     }
 
+    describe('Sysbox application mode', () => {
+      const request = {
+        name: 'sandbox-profile',
+        image: 'node:24',
+        cpus: 1,
+        memoryMib: 256,
+        workdir: '/workspace',
+        env: { APP_ENV: 'test' },
+      };
+      const config = () => {
+        const c = buildConfig();
+        c.runtime.docker!.hardening!.sysboxApplicationMode = true;
+        return c;
+      };
+
+      beforeEach(() => {
+        info.mockResolvedValue({
+          SecurityOptions: ['name=seccomp,profile=builtin', 'name=apparmor'],
+        });
+        getImage.mockReturnValue({ inspect: jest.fn().mockResolvedValue({}) });
+        getContainer.mockReturnValue({
+          inspect: jest.fn().mockRejectedValue({ statusCode: 404 }),
+        });
+      });
+
+      function emulateDocker(extraEnv: string[] = []) {
+        const container = execableContainer();
+        const inspect = jest.fn().mockImplementation(async () => {
+          const opts = createContainer.mock.calls[0][0];
+          return {
+            Config: { Env: [...opts.Env, ...extraEnv] },
+            HostConfig: { Privileged: false, ...opts.HostConfig },
+            State: { Status: 'exited' },
+          };
+        });
+        container.inspect = inspect;
+        createContainer.mockResolvedValue(container);
+        return container;
+      }
+
+      it('sets the runtime policy before launching a sandbox', async () => {
+        const container = emulateDocker();
+        await (await buildProvider(config())).create(request);
+        expect(container.start).toHaveBeenCalledTimes(1);
+        expect(createContainer.mock.calls[0][0].Env).toEqual([
+          'APP_ENV=test',
+          'SYSBOX_SYSCONT_MODE=FALSE',
+          'SYSBOX_HONOR_CAPS=TRUE',
+          'SYSBOX_ALLOW_TRUSTED_XATTR=FALSE',
+        ]);
+      });
+
+      it.each([false, true])(
+        'keeps the fixed runtime settings until env -i for browser exec (stream=%s)',
+        async (stream) => {
+          const container = emulateDocker();
+          const provider = await buildProvider(config());
+          const sandbox = await provider.create(request);
+          const { Env, HostConfig } = createContainer.mock.calls[0][0];
+          container.inspect.mockResolvedValue({
+            Config: {
+              Env,
+              User: '1000:18080',
+              Labels: { 'devic-sandbox.browser': 'isolated-v1' },
+            },
+            HostConfig: { ...HostConfig, Tmpfs: { '/run/devic-browser': 'rw' } },
+          });
+          const options = await (sandbox as any).browserExecOptions(stream);
+          expect(options.Env).toEqual([
+            'APP_ENV=',
+            'SYSBOX_SYSCONT_MODE=FALSE',
+            'SYSBOX_HONOR_CAPS=TRUE',
+            'SYSBOX_ALLOW_TRUSTED_XATTR=FALSE',
+          ]);
+          expect(options.Cmd.slice(0, 2)).toEqual(['/usr/bin/env', '-i']);
+          expect(options.Cmd.join(' ')).not.toContain('APP_ENV');
+          expect(options.Cmd.join(' ')).not.toContain('SYSBOX_');
+        },
+      );
+
+      it('applies the same policy to offline baseline helpers', async () => {
+        const helper = emulateDocker();
+        const container = helper;
+        container.wait = jest.fn().mockResolvedValue({ StatusCode: 0 });
+        container.logs = jest.fn().mockResolvedValue(Buffer.alloc(0));
+        const provider = await buildProvider(config());
+        await (provider as any).getBaseManifest('node:24');
+        expect(createContainer.mock.calls[0][0].HostConfig).toMatchObject({
+          Runtime: 'sysbox-runc',
+          NetworkMode: 'none',
+          CapDrop: ['ALL'],
+          SecurityOpt: ['no-new-privileges:true', 'apparmor=docker-default'],
+          PidsLimit: 512,
+        });
+        expect(helper.remove).toHaveBeenCalled();
+      });
+
+      it('rejects caller-supplied runtime settings before container operations', async () => {
+        const provider = await buildProvider(config());
+        await expect(
+          provider.create({ ...request, env: { SYSBOX_SETTING: 'private' } }),
+        ).rejects.toThrow('reserved');
+        expect(getImage).not.toHaveBeenCalled();
+        expect(getContainer).not.toHaveBeenCalled();
+        expect(createContainer).not.toHaveBeenCalled();
+      });
+
+      it.each(['node:24', 'devic-snapshot:profile-test'])(
+        'discards %s containers with inherited runtime settings before start',
+        async (image) => {
+          const container = emulateDocker(['SYSBOX_UNKNOWN=private']);
+          const provider = await buildProvider(config());
+          const baselineImage = image === request.image ? undefined : request.image;
+          await expect(
+            provider.create({ ...request, image, baselineImage }),
+          ).rejects.toThrow('does not match the Sysbox application profile');
+          expect(container.start).not.toHaveBeenCalled();
+          expect(container.remove).toHaveBeenCalledWith({ force: true, v: true });
+        },
+      );
+
+      it('requires a compatible runtime and security options', async () => {
+        const wrongRuntime = config();
+        wrongRuntime.runtime.docker!.runtime = 'runc';
+        await expect(buildProvider(wrongRuntime)).rejects.toThrow('sysbox-runc');
+        const wrongCaps = config();
+        wrongCaps.runtime.docker!.hardening!.dropAllCaps = false;
+        await expect(buildProvider(wrongCaps)).rejects.toThrow('dropAllCaps');
+        const provider = await buildProvider(config());
+        info.mockResolvedValueOnce({ SecurityOptions: ['name=apparmor'] });
+        await expect(provider.create(request)).rejects.toThrow('seccomp');
+        info.mockResolvedValue({ SecurityOptions: ['name=seccomp'] });
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await expect(provider.create(request)).rejects.toThrow('AppArmor');
+        }
+        expect(createContainer).not.toHaveBeenCalled();
+      });
+
+      it('blocks starting and connecting to legacy containers without removing them', async () => {
+        const legacy = fakeContainer({
+          inspectResult: { State: { Status: 'exited' }, Config: { Env: [] } },
+        });
+        getContainer.mockReturnValue(legacy);
+        const handle = await (await buildProvider(config())).get(request.name);
+        await expect(handle!.start()).rejects.toThrow('application profile');
+        await expect(handle!.connect()).rejects.toThrow('application profile');
+        expect(legacy.start).not.toHaveBeenCalled();
+        expect(legacy.remove).not.toHaveBeenCalled();
+      });
+    });
+
     it('respects hardening.readOnlyRootfs and inlines a seccomp profile file', async () => {
       getImage.mockReturnValue({ inspect: jest.fn().mockResolvedValue({}) });
       createContainer.mockResolvedValue(execableContainer());
