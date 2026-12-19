@@ -1,4 +1,6 @@
+import { diffManifests, parseManifest } from '../runtime/sysbox-diff.util';
 import {
+  archiveFileList,
   buildExcludeMatcher,
   partitionChanges,
   isSafeDeletePath,
@@ -99,6 +101,64 @@ describe('partitionChanges', () => {
     expect(present).toEqual(['usr/local/bin/cowsay']);
     expect(deletes).toEqual([]);
     expect(excludedCount).toBe(2);
+  });
+});
+
+describe('binary snapshot names', () => {
+  it('preserves mixed filename encodings through JSON, filtering and tar input', () => {
+    const bad = Buffer.from('work/na\xefve\\name', 'latin1');
+    const utf8 = Buffer.from('work/naïve\\name');
+    const records = [bad, utf8, Buffer.from('tmp/a\xff', 'latin1')].map((path) =>
+      Buffer.concat([Buffer.from('/'), path, Buffer.from('\t3\0')]),
+    );
+    const changes = diffManifests(new Map(), parseManifest(Buffer.concat(records)));
+    const part = partitionChanges(
+      JSON.parse(JSON.stringify(changes)),
+      buildExcludeMatcher({ cleanup: 'none' }),
+    );
+    expect(part.excludedCount).toBe(1);
+    expect(archiveFileList(part.present)).toEqual(
+      Buffer.concat([bad, Buffer.from('\n'), utf8, Buffer.from('\n')]),
+    );
+  });
+
+  it('rejects an inconsistent name or a non-UTF-8 base deletion', () => {
+    const pathBase64 = Buffer.from('/test\xff', 'latin1').toString('base64');
+    expect(() => partitionChanges([
+      { path: '/other', kind: 'A', pathBase64 },
+    ], () => false)).toThrow('Inconsistent');
+    expect(() => partitionChanges([
+      { path: '/test\uFFFD', kind: 'D', pathBase64 },
+    ], () => false)).toThrow('deletion');
+  });
+
+  it('keeps carriage returns in added and changed paths, including binary names', () => {
+    const raw = Buffer.from('work/file\xff\r', 'latin1');
+    const base = parseManifest(Buffer.from('/work/a\rb\t1\0'));
+    const current = parseManifest(Buffer.concat([
+      Buffer.from('/work/a\rb\t2\0/'), raw, Buffer.from('\t3\0'),
+    ]));
+    const { present } = partitionChanges(diffManifests(base, current), () => false);
+    expect(archiveFileList(present)).toEqual(
+      Buffer.concat([Buffer.from('work/a\rb\n'), raw, Buffer.from('\n')]),
+    );
+  });
+
+  it('rejects CR in deletions, embedded NUL, traversal and CRLF', () => {
+    for (const path of ['/work/x\0y', '/work/../x', '/work/x\r\ny']) {
+      expect(() => partitionChanges([{ path, kind: 'A' }], () => false))
+        .toThrow('manifest');
+    }
+    expect(() => partitionChanges([{ path: '/x\r', kind: 'D' }], () => false))
+      .toThrow('manifest');
+    expect(isSafeDeletePath('/x\r')).toBe(false);
+  });
+
+  it('does not split a filename at an embedded LF', () => {
+    const snapshot = parseManifest(Buffer.from('/a\n/b\t4\0'));
+    expect(snapshot.size).toBe(1);
+    expect(() => partitionChanges(diffManifests(new Map(), snapshot), () => false))
+      .toThrow('manifest');
   });
 });
 

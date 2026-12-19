@@ -45,34 +45,49 @@ export const MANIFEST_PRUNE_PATHS = [
 ];
 
 /**
- * `find` command that emits one `<path>\t<size>` line per regular file and
- * symlink, pruning the volatile/pseudo trees. stderr is dropped so unreadable
- * paths don't pollute the manifest.
+ * Record boundaries must survive tabs and newlines in POSIX names. The pipe
+ * used by the baseline also keeps find from escaping bytes for a terminal.
  */
 export function buildManifestFindCommand(): string {
   const prune = MANIFEST_PRUNE_PATHS.map((p) => `-path ${p}`).join(' -o ');
   return (
-    `find / \\( ${prune} \\) -prune -o ` +
-    `\\( -type f -o -type l \\) -printf "%p\\t%s\\n" 2>/dev/null`
+    'find / \\( ' + prune + ' \\) -prune -o ' +
+    '\\( -type f -o -type l \\) -printf "%p\\t%s\\0" 2>/dev/null'
   );
 }
 
+export class InvalidManifestError extends Error {}
+
 /**
- * Parse `find -printf "%p\t%s\n"` output into a path→size map. The size column
- * is split on the LAST tab so paths containing tabs (rare) keep their value.
+ * Latin-1 is a reversible one-byte-per-character map here, not a guess at
+ * the file system's encoding. Compare byte keys before decoding any names.
+ * Two distinct names can otherwise collapse to the same replacement text.
  */
-export function parseManifest(text: string): Map<string, number> {
+export function parseManifest(bytes: Buffer): Map<string, number> {
   const manifest = new Map<string, number>();
-  for (const raw of text.split('\n')) {
-    const line = raw.replace(/\r$/, '');
-    if (!line) continue;
+  const text = bytes.toString('latin1');
+  let offset = 0;
+  while (offset < text.length) {
+    const end = text.indexOf('\0', offset);
+    if (end < 0) throw new InvalidManifestError('Truncated filesystem manifest');
+    const line = text.slice(offset, end);
     const tab = line.lastIndexOf('\t');
-    if (tab <= 0) continue;
-    const path = line.slice(0, tab);
-    const size = Number(line.slice(tab + 1));
-    manifest.set(path, Number.isFinite(size) ? size : -1);
+    if (!line.startsWith('/') || tab < 1 || !/^\d+$/.test(line.slice(tab + 1))) {
+      throw new InvalidManifestError('Invalid filesystem manifest entry');
+    }
+    manifest.set(line.slice(0, tab), Number(line.slice(tab + 1)));
+    offset = end + 1;
   }
   return manifest;
+}
+
+function change(key: string, kind: FsChange['kind']): FsChange {
+  const bytes = Buffer.from(key, 'latin1');
+  const path = bytes.toString('utf8');
+  if (path.includes('\uFFFD') && !Buffer.from(path).equals(bytes)) {
+    return { path, kind, pathBase64: bytes.toString('base64') };
+  }
+  return { path, kind };
 }
 
 /**
@@ -93,11 +108,11 @@ export function diffManifests(
 ): FsChange[] {
   const changes: FsChange[] = [];
   for (const [path, size] of current) {
-    if (!base.has(path)) changes.push({ path, kind: 'A' });
-    else if (base.get(path) !== size) changes.push({ path, kind: 'C' });
+    if (!base.has(path)) changes.push(change(path, 'A'));
+    else if (base.get(path) !== size) changes.push(change(path, 'C'));
   }
   for (const path of base.keys()) {
-    if (!current.has(path)) changes.push({ path, kind: 'D' });
+    if (!current.has(path)) changes.push(change(path, 'D'));
   }
   return changes;
 }

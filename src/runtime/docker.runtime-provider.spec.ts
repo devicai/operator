@@ -12,6 +12,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { CONFIG } from '../config/config.loader';
 import { ModuleConfig } from '../config/config.types';
 import { DockerRuntimeProvider } from './docker.runtime-provider';
+import { InvalidManifestError } from './sysbox-diff.util';
 
 const createContainer = jest.fn();
 const getContainer = jest.fn();
@@ -475,6 +476,32 @@ describe('DockerRuntimeProvider', () => {
       const handle = await provider.get('box');
       const sandbox = await handle!.connect();
       expect(await sandbox.diff()).toEqual([]);
+    });
+
+    it('resolves ambiguous Docker JSON names from raw bytes', async () => {
+      getContainer.mockReturnValue({
+        inspect: jest.fn().mockResolvedValue({ State: { Status: 'running' } }),
+        changes: jest.fn().mockResolvedValue([{ Path: '/x\uFFFD', Kind: 1 }]),
+      });
+      const provider = await buildProvider(runcCfg());
+      const sandbox = await (await provider.get('box'))!.connect();
+      const resolved = [{ path: '/x\uFFFD', pathBase64: 'L3j/', kind: 'A' }];
+      jest.spyOn(sandbox as any, 'diffViaBaseManifest').mockResolvedValue(resolved);
+      expect(await sandbox.diff()).toEqual(resolved);
+    });
+
+    it('does not silently fall back after a malformed manifest', async () => {
+      const changes = jest.fn().mockResolvedValue([]);
+      getContainer.mockReturnValue({
+        inspect: jest.fn().mockResolvedValue({ State: { Status: 'running' } }),
+        changes,
+      });
+      const provider = await buildProvider();
+      const sandbox = await (await provider.get('box'))!.connect();
+      jest.spyOn(sandbox as any, 'diffViaBaseManifest')
+        .mockRejectedValue(new InvalidManifestError('Truncated filesystem manifest'));
+      await expect(sandbox.diff()).rejects.toThrow('Truncated filesystem manifest');
+      expect(changes).not.toHaveBeenCalled();
     });
 
     it('falls back to docker diff under sysbox when the manifest walk fails', async () => {
