@@ -1,5 +1,7 @@
 import { LinkPolicyService } from '../ingress/link-policy.service';
 import type { SnapshotDocument } from '../schemas/snapshot.schema';
+import { IsInt, Min } from 'class-validator';
+import { ApiProperty } from '@nestjs/swagger';
 import {
   Controller,
   Header,
@@ -31,6 +33,13 @@ import { ImportSnapshotDto } from './dto/import-snapshot.dto';
 import { UpdateSnapshotDto } from './dto/update-snapshot.dto';
 import { inspectStartCommand } from './start-command.validation';
 import { uploadLimits } from '../config/upload-limits';
+
+class RollbackSnapshotDto {
+  @ApiProperty({ description: 'Current snapshot version before rollback' })
+  @IsInt()
+  @Min(1)
+  expectedVersion: number;
+}
 
 @ApiTags('Snapshots')
 @Controller('snapshots')
@@ -104,6 +113,13 @@ export class SnapshotsController {
     );
   }
 
+  @Get(':id/prewarm')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'Get worker image readiness for the current snapshot generation' })
+  prewarmStatus(@Param('id') id: string, @Req() req: any) {
+    return this.service.prewarmStatus(id, req.extensionScope ?? {});
+  }
+
   @Get(':id/download')
   @ApiOperation({ summary: 'Download snapshot contents as a ZIP archive' })
   async download(
@@ -158,7 +174,7 @@ export class SnapshotsController {
 
   @Patch(':id')
   @ApiOperation({
-    summary: 'Update a snapshot subdomain, link access, auto-restart and start command',
+    summary: 'Update a snapshot subdomain, link access, auto-restart, start command and minimum replicas',
     description:
       'Sets the subdomain this snapshot is served under, whether visiting ' +
       'that URL restores it when nothing is running, and what to run once it ' +
@@ -197,6 +213,13 @@ export class SnapshotsController {
   private async withAccess(doc: SnapshotDocument) {
     const [policy] = await this.policy.forSnapshots([doc]);
     return { ...this.withPublicUrl(doc), ...policy };
+  }
+
+  @Post(':id/rollback')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Restore the retained generation of an idle snapshot as a new version' })
+  rollback(@Param('id') id: string, @Body() dto: RollbackSnapshotDto, @Req() req: any) {
+    return this.service.rollback(id, dto.expectedVersion, req.extensionScope ?? {});
   }
 
   @Delete(':id')

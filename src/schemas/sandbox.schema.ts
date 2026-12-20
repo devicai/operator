@@ -151,6 +151,9 @@ export class Sandbox {
   @Prop()
   savingSnapshotId?: string;
 
+  @Prop()
+  savingAttemptId?: string;
+
   @ApiProperty({
     description:
       'True once this sandbox has been handed out from the hot pool. Unlike ' +

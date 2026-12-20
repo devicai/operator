@@ -1,3 +1,4 @@
+import { dockerStdout } from './docker-stdout';
 import type {
   BrowserControlRequest,
   BrowserRequest,
@@ -7,7 +8,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import Docker from 'dockerode';
 import { pipeline } from 'stream/promises';
-import { PassThrough, Readable } from 'stream';
+import { PassThrough, Readable, Transform, Writable } from 'stream';
 import {
   createReadStream,
   createWriteStream,
@@ -20,7 +21,8 @@ import {
 import { dirname, isAbsolute, resolve } from 'path';
 import { CONFIG } from '../config/config.loader';
 import { DockerHardeningConfig, ModuleConfig } from '../config/config.types';
-import { isImageAllowed } from './admission.util';
+import { createFirewall, removeFirewall, sweepFirewalls } from './docker-firewall';
+import { isImageAllowed, sanitizeHostPorts } from './admission.util';
 import {
   applicationEnv,
   checkApplicationContainer,
@@ -214,11 +216,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       JSON.parse(json); // fail fast on a malformed profile
       return `seccomp=${json}`;
     } catch (err) {
-      this.logger.warn(
-        `seccompProfile '${p}' could not be loaded (${(err as Error).message}); ` +
-          'falling back to the daemon default profile',
-      );
-      return null;
+      throw new Error(`Could not load configured seccomp profile '${p}'`, { cause: err });
     }
   }
 
@@ -268,26 +266,39 @@ export class DockerRuntimeProvider implements RuntimeProvider {
    */
   private networkFor(cfg: RuntimeSandboxConfig): string {
     if (cfg.networkPolicy === 'deny-all') return 'none';
-    if (this.ingressEnabled) return isolatedNetworkName(cfg.name);
+    if (this.ingressEnabled || this.config.traffic?.egress) return isolatedNetworkName(cfg.name);
     return this.defaultNetwork;
   }
 
-  async create(cfg: RuntimeSandboxConfig): Promise<RuntimeSandbox> {
+  async create(cfg: RuntimeSandboxConfig, cachedId?: string): Promise<RuntimeSandbox> {
     await this.ensureDaemonInfo();
     const requested = Object.entries(cfg.env).map(([k, v]) => `${k}=${v}`);
     const env = this.hardening.sysboxApplicationMode
       ? applicationEnv(requested)
       : requested;
-    await this.ensureImage(cfg.image);
-    await this.removeIfExists(cfg.name);
+    await this.ensureImage(cfg.image, cfg.baselineImage);
+    if (cachedId) {
+      // Worker-only path. Never pull a supplied cache reference or take one
+      // from the wire. Resolve and launch by immutable local image ID.
+      const derived = await this.docker.getImage(cachedId).inspect();
+      const base = await this.docker.getImage(cfg.image).inspect();
+      const labels = derived.Config?.Labels;
+      if (!cfg.allocation || !labels || derived.Id !== cachedId ||
+          labels['operator.restore.owner'] !== cfg.allocation.owner ||
+          labels['operator.restore.base'] !== base.Id || cfg.browserEnabled)
+        throw Error('Invalid worker restore image');
+    }
+    if (!cfg.allocation) await this.removeIfExists(cfg.name);
 
     const exposed: Record<string, Record<string, never>> = {};
     const portBindings: Record<
       string,
       Array<{ HostPort: string; HostIp?: string }>
     > = {};
-    if (cfg.ports) {
-      for (const [hostPort, guestPort] of Object.entries(cfg.ports)) {
+    const filtered = cfg.networkPolicy !== 'deny-all' && this.config.traffic?.egress !== undefined;
+    if (cfg.ports && !filtered && cfg.networkPolicy !== 'deny-all') {
+      const { ports } = sanitizeHostPorts(cfg.ports, { allow: this.allowHostPortPublishing });
+      for (const [hostPort, guestPort] of Object.entries(ports)) {
         const key = `${guestPort}/tcp`;
         exposed[key] = {};
         // Bind to loopback only: host publishing is an opt-in escape hatch and
@@ -296,16 +307,16 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       }
     }
 
-    const networkMode = this.networkFor(cfg);
+    let networkMode = this.networkFor(cfg);
     if (
-      this.ingressEnabled &&
+      (this.ingressEnabled || filtered) &&
       cfg.networkPolicy !== 'deny-all'
     ) {
       await this.ensureIsolatedNetwork(networkMode);
     }
 
     const securityOpt: string[] = [];
-    if (this.hardening.noNewPrivileges) {
+    if (filtered || this.hardening.noNewPrivileges) {
       securityOpt.push('no-new-privileges:true');
     }
     if (this.seccompOpt) {
@@ -326,63 +337,86 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       ? '1000:18080'
       : this.hardening.runAsUser?.trim();
 
-    const container = await this.docker.createContainer({
-      name: cfg.name,
-      Image: cfg.image,
-      Env: env,
-      WorkingDir: cfg.workdir,
-      User: runAsUser || undefined,
-      Cmd: ['/bin/sh', '-c', 'sleep infinity'],
-      Tty: false,
-      ExposedPorts: exposed,
-      HostConfig: {
-        Runtime: this.runtime,
-        Memory: cfg.memoryMib * 1024 * 1024,
-        NanoCpus: cfg.cpus * 1_000_000_000,
-        NetworkMode: networkMode,
-        PortBindings: portBindings,
-        CapDrop:
-          isolatedBrowser || this.hardening.dropAllCaps ? ['ALL'] : undefined,
-        ...(isolatedBrowser && {
-          Tmpfs: {
-            '/run/devic-browser':
-              'rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=18081,gid=18080',
-          },
-        }),
-        ReadonlyRootfs: this.hardening.readOnlyRootfs,
-        SecurityOpt: securityOpt.length ? securityOpt : undefined,
-        PidsLimit: this.hardening.pidsLimit,
-        AutoRemove: false,
-      },
-      Labels: {
-        ...(isolatedBrowser && { 'devic-sandbox.browser': 'isolated-v1' }),
-        'devic-sandbox.managed': 'true',
-        'devic-sandbox.name': cfg.name,
-        ...(cfg.baselineImage
-          ? { [BASELINE_IMAGE_LABEL]: cfg.baselineImage }
-          : {}),
-      },
-    });
-
-    if (this.hardening.sysboxApplicationMode) {
+    if (filtered) {
       try {
-        checkApplicationContainer(await container.inspect(), this.hardening);
-        await container.start();
+        networkMode = await createFirewall(
+          this.docker, cfg.name, networkMode, this.config.traffic!,
+          this.ingressEnabled ? (cfg.exposedHttpPort ?? this.config.ingress?.defaultUpstreamPort ?? 80) : 0,
+        );
       } catch (err) {
-        await container.remove({ force: true, v: true }).catch(() => undefined);
-        if (this.ingressEnabled && cfg.networkPolicy !== 'deny-all') {
-          await this.removeIsolatedNetwork(networkMode);
-        }
+        await this.removeIsolatedNetwork(networkMode);
         throw err;
       }
-    } else {
-      await container.start();
     }
+    try {
+      const container = await this.docker.createContainer({
+        name: cfg.name,
+        Image: cachedId ?? cfg.image,
+        Env: env,
+        WorkingDir: cfg.workdir,
+        User: runAsUser || undefined,
+        Cmd: ['/bin/sh', '-c', 'sleep infinity'],
+        Tty: false,
+        ...(!filtered && { ExposedPorts: exposed }),
+        HostConfig: {
+          Runtime: this.runtime,
+          Memory: cfg.memoryMib * 1024 * 1024,
+          NanoCpus: cfg.cpus * 1_000_000_000,
+          NetworkMode: networkMode,
+          ...(!filtered && { PortBindings: portBindings }),
+          CapDrop:
+            filtered || isolatedBrowser || this.hardening.dropAllCaps ? ['ALL'] : undefined,
+          ...(isolatedBrowser && {
+            Tmpfs: {
+              '/run/devic-browser':
+                'rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=18081,gid=18080',
+            },
+          }),
+          ReadonlyRootfs: this.hardening.readOnlyRootfs,
+          SecurityOpt: securityOpt.length ? securityOpt : undefined,
+          PidsLimit: this.hardening.pidsLimit,
+          AutoRemove: false,
+        },
+        Labels: {
+          ...(isolatedBrowser && { 'devic-sandbox.browser': 'isolated-v1' }),
+          'devic-sandbox.managed': 'true',
+          'devic-sandbox.name': cfg.name,
+          ...(cfg.allocation && {
+            'devic-sandbox.worker': cfg.allocation.owner,
+            'operator.cpus': String(cfg.cpus),
+            'operator.memory': String(cfg.memoryMib),
+            'operator.disk': String(cfg.allocation.diskMib),
+            'operator.port': String(
+              cfg.networkPolicy === 'deny-all' ? 0 : cfg.exposedHttpPort,
+            ),
+          }),
+          ...(cfg.baselineImage ? { [BASELINE_IMAGE_LABEL]: cfg.baselineImage } : {}),
+        },
+      });
 
-    const sandbox = this.cacheSandbox(cfg.name, container);
-    // Make sure the workdir exists. Some images ship without /workspace.
-    await sandbox.exec(`mkdir -p ${shellEscape(cfg.workdir)}`);
-    return sandbox;
+      if (this.hardening.sysboxApplicationMode) {
+        try {
+          checkApplicationContainer(await container.inspect(), this.hardening);
+          await container.start();
+        } catch (err) {
+          await container.remove({ force: true, v: true }).catch(() => undefined);
+          if (this.ingressEnabled && cfg.networkPolicy !== 'deny-all') {
+            await this.removeIsolatedNetwork(networkMode);
+          }
+          throw err;
+        }
+      } else {
+        await container.start();
+      }
+
+      const sandbox = this.cacheSandbox(cfg.name, container);
+      // Make sure the workdir exists. Some images ship without /workspace.
+      await sandbox.exec(`mkdir -p ${shellEscape(cfg.workdir)}`);
+      return sandbox;
+    } catch (err) {
+      if (filtered) await this.remove(cfg.name);
+      throw err;
+    }
   }
 
   /**
@@ -446,15 +480,13 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       HostConfig: {
         Runtime: this.runtime,
         AutoRemove: false,
-        ...(strict && {
-          NetworkMode: 'none',
-          CapDrop: ['ALL'],
-          SecurityOpt: [
-            'no-new-privileges:true',
-            'apparmor=' + this.hardening.apparmorProfile.trim(),
-          ],
-          PidsLimit: this.hardening.pidsLimit,
-        }),
+        NetworkMode: 'none',
+        CapDrop: ['ALL'],
+        SecurityOpt: [
+          'no-new-privileges:true',
+          ...(strict ? ['apparmor=' + this.hardening.apparmorProfile.trim()] : []),
+        ],
+        PidsLimit: this.hardening.pidsLimit,
       },
       Labels: {
         'devic-sandbox.managed': 'true',
@@ -539,7 +571,8 @@ export class DockerRuntimeProvider implements RuntimeProvider {
         this.logger.warn(`docker remove ${name} failed: ${err.message}`);
       }
     }
-    if (this.ingressEnabled) {
+    if (this.config.traffic?.egress) await removeFirewall(this.docker, name);
+    if (this.ingressEnabled || this.config.traffic?.egress) {
       await this.removeIsolatedNetwork(isolatedNetworkName(name));
     }
   }
@@ -870,7 +903,8 @@ export class DockerRuntimeProvider implements RuntimeProvider {
   }
 
   async sweepOrphanedNetworks(): Promise<number> {
-    if (!this.ingressEnabled) return 0;
+    if (this.config.traffic?.egress) await sweepFirewalls(this.docker, this.networkSweepGraceMs);
+    if (!this.ingressEnabled && !this.config.traffic?.egress) return 0;
 
     let summaries: Docker.NetworkInspectInfo[];
     try {
@@ -943,6 +977,11 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     }
     if (info.State.Status !== 'running') return null;
 
+    const mode = info.HostConfig?.NetworkMode;
+    if (mode?.startsWith('container:')) {
+      info = await this.docker.getContainer(mode.slice('container:'.length)).inspect();
+      if (info.State.Status !== 'running') return null;
+    }
     // Prefer the IP on the configured network, fall back to the first attached
     // network. The proxy reaches the container directly on its bridge IP, so
     // no host port-publishing is required for the ingress feature to work.
@@ -974,7 +1013,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     }
   }
 
-  private async ensureImage(image: string): Promise<void> {
+  private async ensureImage(image: string, baseline?: string): Promise<void> {
     // Snapshot images are built by this module, never named by a caller: the
     // repository is fixed in config and only commitImage() writes to it. Their
     // BASE image already passed this check when the snapshot was created, so
@@ -987,7 +1026,12 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     // just its base plus content that tenant already wrote — content the
     // per-sandbox disk cap governs. Enforcing it here would only make restores
     // from the cache fail while the identical tarball restore succeeded.
-    if (this.isSnapshotImage(image)) return;
+    if (this.isSnapshotImage(image)) {
+      if (!baseline || !isImageAllowed(baseline, this.imagesPolicy.allowlist)) {
+        throw new Error('Snapshot images require an admitted baseline');
+      }
+      return;
+    }
 
     // Admission backstop: every create/restore/hot-pool path funnels through
     // here, so an unlisted image is rejected before it is ever pulled or run.
@@ -997,7 +1041,9 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       );
     }
     try {
-      await this.docker.getImage(image).inspect();
+      const local = await this.docker.getImage(image).inspect();
+      if (local?.Config?.Labels?.['operator.restore.owner'])
+        throw new Error('Worker restore images are private');
       await this.assertImageSize(image);
       return;
     } catch (err: any) {
@@ -1234,6 +1280,7 @@ class DockerSandbox implements RuntimeSandbox {
     opts: {
       input?: Buffer;
       inputFile?: string;
+      transform?: Transform;
       browserOptions?: Docker.ExecCreateOptions;
     } = {},
   ): Promise<{ code: number; stdout: Buffer; stderr: Buffer }> {
@@ -1266,7 +1313,9 @@ class DockerSandbox implements RuntimeSandbox {
       // Its readable half stays open until the command reports its result.
       await Promise.all([
         completed,
-        pipeline(createReadStream(opts.inputFile), stream),
+        opts.transform
+          ? pipeline(createReadStream(opts.inputFile), opts.transform, stream)
+          : pipeline(createReadStream(opts.inputFile), stream),
       ]);
     } else {
       if (opts.input !== undefined) {
@@ -1499,6 +1548,30 @@ class DockerSandbox implements RuntimeSandbox {
         `writeFile ${filePath} failed (exit ${code}): ${stderr.toString('utf-8').trim()}`,
       );
     }
+  }
+
+  async captureArchive(command: string, dest: string | Writable, transform?: Transform) {
+    const exec = await this.container.exec({
+      Cmd: ['/bin/sh', '-c', command], AttachStdout: true, AttachStderr: true, Tty: false,
+    });
+    const output = await exec.start({ hijack: true, stdin: false });
+    const errors: Buffer[] = [];
+    const source = dockerStdout(output as Readable, errors);
+    const file = typeof dest === 'string'
+      ? createWriteStream(dest, { mode: 0o600 }) : dest;
+    try {
+      if (transform) await pipeline(source, transform, file);
+      else await pipeline(source, file);
+      const result = await exec.inspect();
+      if (result.ExitCode !== 0) throw new Error('Archive capture failed: ' + Buffer.concat(errors).toString());
+    } finally {
+      (output as Readable).destroy();
+    }
+  }
+
+  async extractArchive(command: string, src: string, transform?: Transform) {
+    const { code, stderr } = await this.execRaw(command, { inputFile: src, transform });
+    if (code !== 0) throw new Error('Archive extraction failed: ' + stderr.toString().slice(0, 4096));
   }
 
   async copyToHost(guestPath: string, hostPath: string): Promise<void> {
@@ -2055,5 +2128,3 @@ class DockerShellSession implements ShellSession {
     this.markClosed();
   }
 }
-
-

@@ -201,36 +201,44 @@ export class SandboxesService {
     await this.resourceUsage.assertMemoryAvailable(memoryMib);
 
     const sandboxId = nanoid(12);
-    const containerName = `sandbox-${sandboxId}`;
+    const allocation = this.runtime.plan?.(sandboxId, cpus, memoryMib);
+    const containerName = allocation?.name ?? `sandbox-${sandboxId}`;
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
 
-    const doc = await this.sandboxRepo.create(
-      {
-        sandboxId,
-        name: containerName,
-        profileId: dto.profileId,
-        ingressAccess: dto.ingressAccess,
-        status: SandboxStatus.CREATING,
-        image,
-        workdir,
-        currentCwd: workdir,
-        cpus,
-        memoryMib,
-        browserEnabled: dto.browserEnabled === true,
-        envVars,
-        networkPolicy,
-        ports,
-        ttlSeconds,
-        expiresAt,
-        autoExtend: dto.autoExtend ?? false,
-        bindingId: dto.bindingId,
-        exposedHttpPort,
-        commandCount: 0,
-        recentCommands: [],
-        metadata: {},
-      } as any,
-      scope,
-    );
+    const doc = await this.sandboxRepo
+      .create(
+        {
+          sandboxId,
+          name: containerName,
+          profileId: dto.profileId,
+          ingressAccess: dto.ingressAccess,
+          status: SandboxStatus.CREATING,
+          image,
+          workdir,
+          currentCwd: workdir,
+          cpus,
+          memoryMib,
+          browserEnabled: dto.browserEnabled === true,
+          envVars,
+          networkPolicy,
+          ports,
+          ttlSeconds,
+          expiresAt,
+          autoExtend: dto.autoExtend ?? false,
+          bindingId: dto.bindingId,
+          exposedHttpPort,
+          commandCount: 0,
+          recentCommands: [],
+          metadata: allocation
+            ? { workerId: allocation.workerId, volume: allocation.volume }
+            : {},
+        } as any,
+        scope,
+      )
+      .catch((err) => {
+        this.runtime.cancel?.(containerName);
+        throw err;
+      });
 
     try {
       const sandbox = await this.runtime.create({
@@ -242,6 +250,7 @@ export class SandboxesService {
         browserEnabled: dto.browserEnabled === true,
         env: envVars,
         ports,
+        exposedHttpPort,
         networkPolicy,
       });
       await this.registry.register(sandboxId, containerName, ttlSeconds);
@@ -995,6 +1004,7 @@ export class SandboxesService {
         await sandbox.detach();
       }
     } catch (err) {
+      if (this.runtime.plan) throw err;
       this.logger.warn(`Error stopping sandbox ${doc.sandboxId}: ${(err as Error).message}`);
     }
 
@@ -1046,6 +1056,7 @@ export class SandboxesService {
     try {
       await this.runtime.remove(doc.name);
     } catch (err) {
+      if (this.runtime.plan) throw err;
       this.logger.warn(`Error removing sandbox ${doc.sandboxId}: ${(err as Error).message}`);
     }
 

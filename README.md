@@ -14,7 +14,7 @@ The runtime is selected via `runtime.type` in `config.yml` and can be swapped at
 - **Sandbox Lifecycle** — Create, stop, destroy lightweight microVMs with configurable TTL
 - **Command Execution** — Run commands inside sandboxes with CWD tracking and environment variables
 - **File Operations** — Read and write files inside running sandboxes, with upload/download support
-- **Snapshots** — Capture sandbox filesystem state as `.tar.gz` archives, restore (linked) or fork (independent)
+- **Snapshots** — Stream gzip or zstd archives, store locally or in S3, restore linked sessions or fork independently
 - **Profiles** — Reusable configuration templates (image, resources, env vars, init scripts, ports)
 - **Interactive Terminal** — WebSocket-based terminal with streaming stdout/stderr
 - **MCP Server** — Built-in HTTP MCP server exposing sandbox tools for AI agents
@@ -90,7 +90,9 @@ All configuration is in `config.yml`. Environment variables are supported via `$
 | `runtime` | Selects the backend (`microsandbox` or `docker`) and its options |
 | `mcp` | MCP server (enabled, path) |
 | `extensions` | Dynamic entity scoping (for multi-tenancy) |
-| `auth` | API key or JWT authentication |
+| `auth` | API key authentication for REST and terminal |
+| `ingress`, `traffic` | [Signed preview URLs and traffic rules](docs/security-and-storage.md) |
+| `snapshots` | [Archive storage, compression and image cache](docs/security-and-storage.md#snapshot-storage) |
 | `webhooks` | Event-driven HTTP callbacks |
 | `resourceLimits` | Module-wide caps for total RAM, snapshot disk usage and per-sandbox disk |
 
@@ -354,7 +356,7 @@ The restore endpoint accepts a `linked` flag:
 
 Restoring mints a new `sandboxId` every time, so publishing a sandbox under its
 own id gives a URL that dies with the session — no good for a service someone
-wants to link to. Instead, **a sandbox restored from a snapshot is published
+wants to link to. Instead, **a linked sandbox restored from a snapshot is published
 under the snapshot's subdomain**:
 
 ```
@@ -893,11 +895,15 @@ extensions:
 
 Devic sends these headers automatically. No code changes needed.
 
+## Distributed execution (experimental)
+
+Omitting `cluster` keeps the standalone service. A [single control plane and Docker workers](docs/control-plane.md) can also share the API. Workers initiate mutually authenticated connections. Each snapshot can live on its originating volume or move between eligible workers through S3. Use a fresh database and Redis for the cluster.
+
 ## Roadmap
 
 Planned improvements:
 
-- **External snapshot storage** — Support for pluggable storage backends (S3, GCS, Azure Blob) for snapshot archives. Currently stored on the local filesystem under `~/.devic-sandbox/snapshots/` (legacy `~/.microsandbox/snapshots/` is still read transparently).
+- **Controller failover** — generation fencing across redundant controllers and verified worker image caches.
 - **Snapshot scheduling** — Periodic auto-snapshots for long-running sandboxes.
 - **Resource metrics** — Per-sandbox CPU, memory, disk and network usage from the active runtime backend.
 - **Additional runtime backends** — gVisor (`runsc`) and Daytona self-hosted are candidates once the abstraction stabilises.

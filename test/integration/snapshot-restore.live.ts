@@ -17,13 +17,9 @@
  */
 
 import 'reflect-metadata';
-import Docker from 'dockerode';
 import { existsSync, statSync, unlinkSync } from 'fs';
-import { join } from 'path';
-import { homedir } from 'os';
 import { DockerRuntimeProvider } from '../../src/runtime/docker.runtime-provider';
 import { SnapshotsService } from '../../src/snapshots/snapshots.service';
-import { SandboxesService } from '../../src/sandboxes/sandboxes.service';
 import type { ModuleConfig } from '../../src/config/config.types';
 
 const IMAGE = process.env.LIVE_TEST_IMAGE ?? 'alpine:3.20';
@@ -95,7 +91,9 @@ class InMemoryRepo<T extends { _id?: string }> {
     for (const doc of this.docs.values()) {
       let match = true;
       for (const [k, v] of Object.entries(filter)) {
-        if ((doc as any)[k] !== v) {
+        const actual = (doc as any)[k];
+        if (v?.$in ? !v.$in.includes(actual ?? null) :
+            v?.$ne !== undefined ? actual === v.$ne : actual !== v) {
           match = false;
           break;
         }
@@ -103,6 +101,17 @@ class InMemoryRepo<T extends { _id?: string }> {
       if (match) return doc;
     }
     return null;
+  }
+
+  async updateOne(filter: any, update: any) {
+    const doc = await this.findOne(filter);
+    return doc?._id ? this.updateById(doc._id, update) : null;
+  }
+
+  async findOwningSandbox(snapshotId: string, except?: string) {
+    return [...this.docs.values()].find((doc: any) =>
+      doc.snapshotId === snapshotId && doc.status === 'running' && doc.sandboxId !== except,
+    ) ?? null;
   }
 
   async updateById(id: string, update: any, _scope?: any): Promise<T | null> {
@@ -123,6 +132,7 @@ class InMemoryRepo<T extends { _id?: string }> {
         }
       }
     }
+    for (const k of Object.keys(update.$unset ?? {})) delete (doc as any)[k];
     if (update.$inc) {
       for (const [k, v] of Object.entries(update.$inc)) {
         (doc as any)[k] = ((doc as any)[k] ?? 0) + Number(v);
@@ -169,6 +179,7 @@ class StubResourceUsage {
  * be allowed to rot behind the cache.
  */
 class StubImageService {
+  canCommitLive() { return false; }
   registerTarballApplier() {}
   isEnabled() {
     return false;
@@ -197,7 +208,7 @@ async function main(): Promise<void> {
     provider,
     new StubImageService() as any,
   );
-  snapshotsService.onModuleInit();
+  // No global boot sweep in a local test sharing a developer host.
 
   // ===========================================================================
   console.log(`▶ Test 1: create source sandbox A on '${IMAGE}'`);
@@ -210,10 +221,11 @@ async function main(): Promise<void> {
     cpus: 1,
     memoryMib: 256,
     env: { FOO: 'from-create' },
-    networkPolicy: 'allow-all',
+    networkPolicy: 'deny-all',
   });
 
-  const docA = await sandboxRepo.create({
+  await sandboxRepo.create({
+    networkPolicy: 'deny-all',
     sandboxId: 'src',
     name: nameA,
     status: 'running',
@@ -259,12 +271,13 @@ async function main(): Promise<void> {
   // ===========================================================================
   console.log(`\n▶ Test 3: restore as LINKED sandbox B`);
   // ===========================================================================
-  const sandboxBDoc = await snapshotsService.restore(
+  const { sandbox: sandboxBDoc } = await snapshotsService.restore(
     snapshot.snapshotId,
     { linked: true } as any,
     {} as any,
   );
 
+  check('B inherited the offline policy', sandboxBDoc.networkPolicy === 'deny-all');
   check(`B status RUNNING`, sandboxBDoc.status === 'running', `got '${sandboxBDoc.status}'`);
   check(
     `B is linked to source snapshot`,
@@ -335,7 +348,7 @@ async function main(): Promise<void> {
   // ===========================================================================
   console.log(`\n▶ Test 5: restore as FORK sandbox C from updated snapshot`);
   // ===========================================================================
-  const sandboxCDoc = await snapshotsService.restore(
+  const { sandbox: sandboxCDoc } = await snapshotsService.restore(
     snapshot.snapshotId,
     { linked: false } as any,
     {} as any,
@@ -394,7 +407,7 @@ async function main(): Promise<void> {
 
   // The c-fork.txt should NOT appear if we restore a NEW sandbox from the
   // snapshot, since the fork's changes never went back to disk.
-  const sandboxDDoc = await snapshotsService.restore(
+  const { sandbox: sandboxDDoc } = await snapshotsService.restore(
     snapshot.snapshotId,
     { linked: false } as any,
     {} as any,
@@ -433,7 +446,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
+main().then(() => process.exit(0)).catch((err) => {
   console.error('fatal error:', err);
   process.exit(1);
 });

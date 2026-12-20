@@ -1,15 +1,20 @@
+import { validateCluster } from '../cluster/config';
 import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import * as yaml from 'js-yaml';
+import { validateTraffic } from './traffic';
 import { ModuleConfig } from './config.types';
 import { DEFAULT_IMAGE_ALLOWLIST } from '../runtime/admission.util';
 
 const ENV_VAR_PATTERN = /\$\{([^}:-]+)(?::-(.*?))?\}/g;
 
 function resolveEnvVars(value: string): string {
-  return value.replace(ENV_VAR_PATTERN, (_, varName: string, defaultValue?: string) => {
-    return process.env[varName] ?? defaultValue ?? '';
-  });
+  return value.replace(
+    ENV_VAR_PATTERN,
+    (_, varName: string, defaultValue?: string) => {
+      return process.env[varName] ?? defaultValue ?? '';
+    },
+  );
 }
 
 function resolveEnvVarsDeep(obj: unknown): unknown {
@@ -102,6 +107,39 @@ export function loadConfig(configPath?: string): ModuleConfig {
     ...(resolved.snapshots ?? {}),
   };
 
+  const s3 = resolved.snapshots.s3;
+  if (s3?.enabled) {
+    if (
+      s3.enabled !== true ||
+      !s3.bucket?.trim() ||
+      Boolean(s3.accessKeyId) !== Boolean(s3.secretAccessKey)
+    ) {
+      throw new Error(
+        'snapshots.s3 requires a bucket and either both credentials or the SDK credential chain',
+      );
+    }
+    if (s3.endpoint) {
+      const url = new URL(s3.endpoint);
+      const local = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+      if (
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        (url.protocol !== 'https:' && !(local && url.protocol === 'http:'))
+      ) {
+        throw new Error(
+          'snapshots.s3.endpoint requires HTTPS outside loopback and no embedded credentials',
+        );
+      }
+    }
+    if (resolved.snapshots.imageCache?.commitLive) {
+      throw new Error(
+        'Remote snapshots need a synchronous archive. Disable imageCache.commitLive',
+      );
+    }
+  }
+
   resolved.hotPool = {
     enabled: false,
     memoryReservePercent: 0,
@@ -111,6 +149,20 @@ export function loadConfig(configPath?: string): ModuleConfig {
     reconcileIntervalMs: 15000,
     ...(resolved.hotPool ?? {}),
   };
+
+  if (resolved.traffic !== undefined) {
+    validateTraffic(resolved.traffic);
+    if (
+      resolved.traffic.egress !== undefined &&
+      (resolved.runtime.type !== 'docker' ||
+        !resolved.traffic.firewallImage?.trim() ||
+        resolved.runtime.docker?.allowHostPortPublishing)
+    ) {
+      throw new Error(
+        'traffic.egress needs Docker, a local traffic.firewallImage and disabled host port publishing',
+      );
+    }
+  }
 
   if (resolved.ingress?.enabled) {
     if (!resolved.ingress.wildcardDomain) {
@@ -166,8 +218,17 @@ export function loadConfig(configPath?: string): ModuleConfig {
         );
       }
     }
+    if (
+      resolved.traffic?.ingress !== undefined &&
+      resolved.runtime.docker?.allowHostPortPublishing
+    ) {
+      throw new Error(
+        'Restricted ingress requires disabled host port publishing',
+      );
+    }
   }
 
+  validateCluster(resolved);
   return resolved;
 }
 
