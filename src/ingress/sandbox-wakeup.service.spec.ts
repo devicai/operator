@@ -1,3 +1,4 @@
+import { CapacityPending } from '../cluster/openstack/demand';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Server, createServer } from 'net';
 import { AddressInfo } from 'net';
@@ -102,6 +103,30 @@ describe('SandboxWakeupService', () => {
     snapshotId: 'snap1',
     status: SnapshotStatus.READY,
     ...over,
+  });
+
+  it('keeps one wake-up claim while waiting for a worker to join', async () => {
+    const config = buildConfig();
+    config.cluster = {
+      role: 'control-plane', openstack: { auto: true, bootSeconds: 600 },
+    } as ModuleConfig['cluster'];
+    service = await build(config);
+    jest.useFakeTimers();
+    try {
+      snapshots.set('my-app', readySnapshot());
+      const restore = jest.fn().mockRejectedValueOnce(new CapacityPending())
+        .mockResolvedValue({ sandboxId: 'newBox' });
+      service.registerRestorer(restore);
+      await Promise.all(Array.from({ length: 10 }, () => service.wake('my-app')));
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect((await service.status('my-app')).message).toMatch(/worker/);
+      expect(service.timeoutSeconds).toBe(720);
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(restore).toHaveBeenCalledTimes(2);
+      expect(registry.failWakeup).not.toHaveBeenCalled();
+      expect(claims.size).toBe(0);
+    } finally { jest.useRealTimers(); }
   });
 
   it('only wakes the exact snapshot named by a signed grant', async () => {

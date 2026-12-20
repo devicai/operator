@@ -40,6 +40,7 @@ async function main() {
     browser: { image },
     ingress: {
       enabled: true,
+      access: 'public',
       wildcardDomain: 'snapshot-qa.invalid',
       proxyHost: '127.0.0.1',
     },

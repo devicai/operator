@@ -3,7 +3,8 @@ import { ValidationPipe, Logger, LogLevel } from '@nestjs/common';
 import { json } from 'express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { WsAdapter } from '@nestjs/platform-ws';
-import { AppModule } from './app.module';
+import { claimController } from './cluster/lock';
+import { startWorker } from './cluster/worker';
 import { loadConfig } from './config/config.loader';
 import { ClientErrorLoggingFilter } from './filters/client-error-logging.filter';
 
@@ -27,6 +28,12 @@ function resolveLogLevels(level?: string): LogLevel[] {
 
 async function bootstrap() {
   const config = loadConfig();
+  if (config.cluster?.role === 'worker') return startWorker(config, config.cluster);
+  const { AppModule } = await import('./app.module');
+  const release =
+    config.cluster?.role === 'control-plane'
+      ? await claimController(config.database.uri!)
+      : undefined;
   const logger = new Logger('Bootstrap');
 
   const app = await NestFactory.create(AppModule, {
@@ -78,6 +85,18 @@ async function bootstrap() {
   // Start
   const port = config.server.port ?? 3200;
   await app.listen(port);
+  if (release) {
+    let closing = false;
+    const shutdown = async () => {
+      if (closing) return;
+      closing = true;
+      await app.close();
+      await release();
+      process.exit(0);
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+  }
 
   logger.log(`Service running on port ${port}`);
   logger.log(`API docs: http://localhost:${port}${basePath}/docs`);
@@ -88,7 +107,7 @@ async function bootstrap() {
     const extNames = config.extensions.properties.map((e) => e.name).join(', ');
     logger.log(`Entity extensions active: ${extNames}`);
   } else {
-    logger.log('No entity extensions configured (standalone mode)');
+    logger.log('Operator role: ' + (config.cluster?.role ?? 'standalone'));
   }
 }
 

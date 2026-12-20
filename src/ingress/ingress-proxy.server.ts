@@ -1,5 +1,7 @@
 import { IngressService } from './ingress.service';
 import { LinkPolicyService, LinkTarget } from './link-policy.service';
+import { RUNTIME_PROVIDER, RuntimeProvider } from '../runtime/runtime-provider.interface';
+import { ingressPolicy } from '../config/traffic';
 import { authorize, Grant, matchesRoute } from './signed-access';
 import { isValidDnsLabel } from './subdomain.util';
 import {
@@ -65,6 +67,7 @@ function isUnreachable(err: NodeJS.ErrnoException): boolean {
 @Injectable()
 export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(IngressProxyServer.name);
+  private allowedClient: Awaited<ReturnType<typeof ingressPolicy>>;
   private server: http.Server | null = null;
 
   constructor(
@@ -76,12 +79,14 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     // Optional so the proxy still runs where no repository is wired; without it
     // a route is simply trusted, which is the conservative half of the choice.
     @Optional() private readonly sandboxRepo?: SandboxRepository,
+    @Optional() @Inject(RUNTIME_PROVIDER) private readonly runtime?: RuntimeProvider,
   ) {}
 
   async onModuleInit(): Promise<void> {
     const cfg = this.config.ingress;
     if (!cfg?.enabled) return;
 
+    this.allowedClient = await ingressPolicy(this.config.traffic);
     const resolved = this.resolved(cfg);
     const server = http.createServer((req, res) => {
       this.handleRequest(req, res, resolved).catch((err) => {
@@ -181,6 +186,13 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     // A cookie or old signed link can still arrive after a policy change.
     // Always consume Operator credentials, even when the new route is public.
     if (!/^\/(?![\/\\])/.test(req.url ?? '/')) return false;
+    const client = this.allowedClient(
+      req.socket.remoteAddress ?? '',
+      req.headers['x-forwarded-for'] as string,
+    );
+    if (!client) return false;
+    req.headers['x-forwarded-for'] = client;
+    delete req.headers.forwarded;
     const grant = authorize(req, this.config.ingress!, label);
     delete req.headers['x-original-url'];
     delete req.headers['x-original-uri'];
@@ -277,18 +289,19 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
     delete headers['te'];
     delete headers['trailer'];
 
-    const xff = req.headers['x-forwarded-for'];
-    const remoteAddr = req.socket.remoteAddress ?? '';
-    headers['x-forwarded-for'] = xff
-      ? `${Array.isArray(xff) ? xff.join(', ') : xff}, ${remoteAddr}`
-      : remoteAddr;
     headers['x-forwarded-host'] = req.headers.host ?? '';
     headers['x-forwarded-proto'] =
       (req.headers['x-forwarded-proto'] as string | undefined) ?? 'http';
     headers['x-devic-sandbox-id'] = upstream.sandboxId;
 
+    const tunnel = await this.runtime?.tunnel?.(
+      upstream.host,
+      upstream.port,
+      upstream.sandboxId,
+    );
     const proxyReq = http.request(
       {
+        ...(tunnel && { createConnection: () => tunnel }),
         host: upstream.host,
         port: upstream.port,
         method: req.method,
@@ -569,22 +582,26 @@ export class IngressProxyServer implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const upstreamSocket = net.connect(
-      upstream.upstreamPort,
+    const tunnel = await this.runtime?.tunnel?.(
       upstream.upstreamHost,
-      () => {
-        const headerLines = [
-          `${req.method} ${req.url} HTTP/${req.httpVersion}`,
-          ...this.serializeHeaders(req.headers),
-          '',
-          '',
-        ];
-        upstreamSocket.write(headerLines.join('\r\n'));
-        if (head && head.length > 0) upstreamSocket.write(head);
-        upstreamSocket.pipe(clientSocket);
-        clientSocket.pipe(upstreamSocket);
-      },
+      upstream.upstreamPort,
+      upstream.sandboxId,
     );
+    const upstreamSocket = tunnel ?? net.connect(upstream.upstreamPort, upstream.upstreamHost);
+    const sendUpgrade = () => {
+      const headerLines = [
+        `${req.method} ${req.url} HTTP/${req.httpVersion}`,
+        ...this.serializeHeaders(req.headers),
+        '',
+        '',
+      ];
+      upstreamSocket.write(headerLines.join('\r\n'));
+      if (head && head.length > 0) upstreamSocket.write(head);
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
+    };
+    if (tunnel) sendUpgrade();
+    else upstreamSocket.once('connect', sendUpgrade);
 
     const closeBoth = () => {
       try {

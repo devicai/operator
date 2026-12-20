@@ -1,4 +1,5 @@
-import { Controller, Get } from '@nestjs/common';
+import { RUNTIME_PROVIDER, RuntimeProvider } from '../runtime/runtime-provider.interface';
+import { Controller, Get, Inject, Optional, NotFoundException } from '@nestjs/common';
 import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { Connection } from 'mongoose';
 import { InjectConnection } from '@nestjs/mongoose';
@@ -8,7 +9,18 @@ import { InjectConnection } from '@nestjs/mongoose';
 export class HealthController {
   private readonly startTime = Date.now();
 
-  constructor(@InjectConnection() private readonly connection: Connection) {}
+  constructor(
+    @InjectConnection() private readonly connection: Connection,
+    @Optional()
+    @Inject(RUNTIME_PROVIDER)
+    private readonly runtime?: RuntimeProvider,
+  ) {}
+
+  @Get('workers')
+  workers() {
+    if (!this.runtime?.workers) throw new NotFoundException();
+    return { workers: this.runtime.workers() };
+  }
 
   @Get()
   @ApiOperation({ summary: 'Basic health check' })

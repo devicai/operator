@@ -3,6 +3,8 @@ import { Observable } from 'rxjs';
 import { ExtensionProperty } from '../config/config.types';
 import { EXTENSIONS_TOKEN } from '../providers/extensions.provider';
 
+export const INFRASTRUCTURE_ROUTE = Symbol('infrastructureRoute');
+
 @Injectable()
 export class ExtensionScopeInterceptor implements NestInterceptor {
   constructor(
@@ -11,6 +13,11 @@ export class ExtensionScopeInterceptor implements NestInterceptor {
   ) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
+    // Infrastructure operations span all tenants and have their own
+    // administrator or single-use bootstrap credentials.
+    if (Reflect.getMetadata(INFRASTRUCTURE_ROUTE, context.getClass()))
+      return next.handle();
+
     const req = context.switchToHttp().getRequest();
     const scope: Record<string, string> = {};
 
