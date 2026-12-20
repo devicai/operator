@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Run only on a test host, using a local trusted Node image.
+set -euo pipefail
+cd "$(dirname "$0")"
+image=${1:?Supply a preloaded Node.js image name or ID}
+runtime=${2:-sysbox-runc}
+mode=${3:-application}
+case "$mode" in
+  application) profile=(-e SYSBOX_SYSCONT_MODE=FALSE -e SYSBOX_HONOR_CAPS=TRUE -e SYSBOX_ALLOW_TRUSTED_XATTR=FALSE) ;;
+  global) profile=() ;;
+  *) echo 'Expected application or global mode' >&2; exit 2 ;;
+esac
+base=$(docker image inspect --format '{{.Id}}' -- "$image")
+for network in none bridge; do
+  docker run --rm -i --pull=never --network="$network" --runtime="$runtime" \
+    --cap-drop=ALL --security-opt=no-new-privileges --security-opt=apparmor=docker-default \
+    --pids-limit=512 "${profile[@]}" --entrypoint=node "$base" - "$network" < network-view.cjs
+done

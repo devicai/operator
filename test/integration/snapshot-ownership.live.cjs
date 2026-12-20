@@ -93,6 +93,13 @@ async function command(id, command) {
   assert.equal(r.code, 0);
   return r.stdout;
 }
+async function verifyInterfaces(id, offline) {
+  if (!applicationMode) return;
+  const program = fs.readFileSync(path.join(root, 'deploy/sysbox/network-view.cjs'), 'base64');
+  const mode = offline ? 'none' : 'bridge';
+  const output = await command(id, `echo '${program}' | base64 -d | node - ${mode}`);
+  assert.match(output, /Verified network namespace and sysfs/);
+}
 async function verifyProfile(id) {
   if (!applicationMode) return;
   const checks = [
@@ -105,6 +112,7 @@ async function verifyProfile(id) {
     'test ! -e /var/run/docker.sock',
   ];
   await command(id, checks.join(' && '));
+  await verifyInterfaces(id, false);
   console.log('Verified Sysbox application profile');
 }
 async function until(fn, message) {
@@ -546,6 +554,7 @@ async function until(fn, message) {
     const detached = await restore(isolated.snapshotId, false);
     for (const box of [disconnected, detached]) {
       assert.equal(box.networkPolicy, 'deny-all');
+      await verifyInterfaces(box.sandboxId, true);
       assert.ok(!box.publicUrl);
       assert.equal(docker('inspect', '--format', '{{.HostConfig.NetworkMode}}', box.name), 'none');
     }

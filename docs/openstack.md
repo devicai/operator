@@ -33,9 +33,10 @@ sudo systemctl restart sysbox
 sudo /usr/local/sbin/operator-enroll --check
 # Exercise a trusted, preloaded Debian-based Node.js image on this builder.
 sudo deploy/openstack/verify-sandbox node:24
+sudo deploy/sysbox/verify-network node:24 sysbox-runc global
 ```
 
-The second command uses the local Docker socket and does not pull an image. It runs the base image, checks the sandbox controls, writes a marker, commits the container and checks two independent launches of the derived image. It removes its temporary container and derived image on exit. Use a disposable builder with no tenants and inspect the exit status before sealing the image.
+The [network view check](../deploy/sysbox/README.md) verifies that the disconnected and bridge instances each see only their own devices. The snapshot check uses the local Docker socket and does not pull an image. It runs the base image, checks the sandbox controls, writes a marker, commits the container and checks two independent launches of the derived image. It removes its temporary container and derived image on exit. Use a disposable builder with no tenants and inspect the exit status before sealing the image.
 
 The probe reads the template and the running host without contacting the controller or creating a key. Verify the effective controls in a disposable sandbox before importing any application data. Require a remapped root UID, zero effective capabilities, `NoNewPrivs: 1`, `Seccomp: 2` and `docker-default (enforce)` in `/proc/self/attr/current`. Test with the target workload and base image. Check that the selected Glance image's minimum disk size fits each intended flavor. A compressed image made on a large builder can still require the builder's full disk capacity.
 

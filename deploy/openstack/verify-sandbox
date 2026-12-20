@@ -19,6 +19,9 @@ set -eu
 node --version
 test ! -e /var/run/docker.sock
 test "$(ls /sys/class/net)" = lo
+test "$(ls /sys/devices/virtual/net)" = lo
+test "$(cat /sys/class/net/lo/address)" = 00:00:00:00:00:00
+awk 'NR > 2 { if ($1 != "lo:") exit 1; seen++ } END { if (seen != 1) exit 1 }' /proc/net/dev
 grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
 grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
 grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status

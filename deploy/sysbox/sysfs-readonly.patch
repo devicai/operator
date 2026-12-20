@@ -1,0 +1,18 @@
+--- a/nsenter/utils.go
++++ b/nsenter/utils.go
+@@ -77,1 +77,11 @@
+-		sysfsMountpoint, err = os.MkdirTemp("/", ".sysbox-sysfs-")
++		// Respect an existing read-only sysfs when making the private view.
++		// A writable mount can be rejected in the sandbox user namespace.
++		var st unix.Statfs_t
++		if err := unix.Statfs("/sys", &st); err != nil {
++			return nil, err
++		}
++		sysFlags := flags
++		if st.Flags&unix.ST_RDONLY != 0 {
++			sysFlags |= unix.MS_RDONLY
++		}
++		sysfsMountpoint, err = os.MkdirTemp("/", ".sysbox-sysfs-")
+@@ -91,1 +101,1 @@
+-		if err = unix.Mount("sysfs", sysfsMountpoint, "sysfs", flags, ""); err != nil {
++		if err = unix.Mount("sysfs", sysfsMountpoint, "sysfs", sysFlags, ""); err != nil {
