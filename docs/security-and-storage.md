@@ -101,3 +101,5 @@ The streamed zstd archive was about 2.2 KiB larger on this sample. The staged pa
 ## Isolation checklist
 
 Run untrusted workloads on dedicated, patched workers. Prefer a separate guest kernel for stronger tenant isolation. Keep runtime sockets, cloud credentials and host mounts outside the guest. Restrict images to reviewed repositories and immutable digests, set memory, process and disk caps, and validate seccomp and AppArmor on each host. An explicitly configured invalid seccomp file now prevents startup. See [runtime hardening](../security/README.md) and [the multi-host design](control-plane.md). These controls reduce exposure. They cannot guarantee containment of every kernel or runtime vulnerability.
+
+For Sysbox hosts, [verify network interface visibility](../deploy/sysbox/README.md) with both a disconnected sandbox and a Docker bridge. A network namespace with no route can still expose device metadata through an incorrectly mounted sysfs.

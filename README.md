@@ -183,6 +183,8 @@ Use a maintained Sysbox CE package for the host OS and architecture. Check the
 before installation. After installation, check that Docker lists `sysbox-runc`
 with `docker info`. Changing the host runtime can affect every container on the
 machine. Drain active workloads and verify their saved data first.
+Before admitting traffic, [check interface visibility](deploy/sysbox/README.md)
+on the target kernel with both a disconnected sandbox and a Docker bridge.
 
 #### Sysbox application mode
 

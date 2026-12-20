@@ -1,0 +1,9 @@
+--- a/libcontainer/container_linux.go
++++ b/libcontainer/container_linux.go
+@@ -2490,1 +2490,5 @@
+-	namespaces := []string{}
++	namespaces := []string{}
++	// Linux selects the network devices exposed by sysfs at mount time.
++	if op == sysfs {
++		namespaces = append(namespaces, fmt.Sprintf("net:/proc/%d/ns/net", childPid))
++	}
