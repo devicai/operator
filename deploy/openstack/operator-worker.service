@@ -1,0 +1,22 @@
+[Unit]
+Description=Operator OpenStack worker
+Requires=docker.service sysbox-mgr.service sysbox-fs.service
+After=docker.service sysbox-mgr.service sysbox-fs.service network-online.target
+ConditionPathExists=/etc/operator/config.yml
+
+[Service]
+EnvironmentFile=/etc/operator/image.env
+Restart=always
+RestartSec=5
+ExecStartPre=/usr/local/sbin/operator-enroll --check-config
+ExecStart=/usr/bin/docker run --rm --pull=never --name operator-worker \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /etc/operator/config.yml:/app/config.yml:ro \
+  -v /etc/operator/ca.pem:/app/ca.pem:ro \
+  -v /etc/operator/worker.key:/app/worker.key:ro \
+  -v /etc/operator/worker.pem:/app/worker.pem:ro \
+  -v /var/lib/operator:/data ${OPERATOR_IMAGE}
+ExecStop=/usr/bin/docker stop operator-worker
+
+[Install]
+WantedBy=multi-user.target

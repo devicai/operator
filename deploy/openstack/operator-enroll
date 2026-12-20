@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Check a prepared OpenStack host before enrollment and every worker start."""
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class Incompatible(RuntimeError):
+    """Only fixed reason codes may leave the machine."""
+
+
+def output(*args):
+    return subprocess.check_output(args, timeout=10, text=True,
+                                   stderr=subprocess.DEVNULL).strip()
+
+
+def require(condition, reason):
+    if not condition:
+        raise Incompatible(reason)
+
+
+def profile(config):
+    cluster = config.get("cluster", {})
+    runtime = config.get("runtime", {})
+    docker = runtime.get("docker", {})
+    socket = "/var/run/docker.sock"
+    cache = cluster.get("restoreCache")
+    require(cluster.get("role") == "worker" and isinstance(cache, dict)
+            and runtime.get("type") == "docker" and docker.get("runtime") == "sysbox-runc"
+            and docker.get("socketPath", socket) == socket, "worker-config")
+    entries, mib = cache.get("maxEntries", 16), cache.get("maxMib")
+    require(type(entries) is int and 1 <= entries <= 256
+            and type(mib) is int and 1 <= mib <= 2147483647, "worker-config")
+
+    info = json.loads(output("docker", "--host=unix://" + socket, "info",
+                             "--format", "{{json .}}"))
+    registered = info.get("Runtimes", {}).get("sysbox-runc", {})
+    require(info.get("OSType") == "linux" and info.get("Driver") == "overlay2"
+            and Path(registered.get("path", "")).name == "sysbox-runc", "docker")
+    security = {opt.split(",", 1)[0] for opt in info.get("SecurityOptions", [])}
+    require({"name=apparmor", "name=seccomp"} <= security, "docker")
+    kernel = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:[-+.]|$)", info.get("KernelVersion", ""))
+    require(kernel and tuple(map(int, kernel.groups()[:2])) >= (6, 8), "kernel")
+
+    # Read only this service invocation, not an earlier successful boot.
+    state = dict(line.split("=", 1) for line in output(
+        "systemctl", "show", "sysbox-mgr.service",
+        "--property=ActiveState,MainPID,InvocationID").splitlines())
+    invocation = state.get("InvocationID", "")
+    pid = state.get("MainPID", "")
+    require(state.get("ActiveState") == "active" and re.fullmatch("[1-9][0-9]*", pid)
+            and re.fullmatch("[0-9a-f]{32}", invocation), "sysbox")
+    output("systemctl", "is-active", "--quiet", "sysbox-fs.service")
+    args = Path("/proc", pid, "cmdline").read_bytes().split(b"\0")
+    # Sysbox system containers can ignore the requested capability drop and
+    # AppArmor profile. Only admit the tested application-container mode.
+    application = {b"syscont-mode": False, b"honor-caps": False}
+    for arg in args[1:]:
+        option, _, value = arg.partition(b"=")
+        option = option.lstrip(b"-")
+        if option in application:
+            allowed = (b"false", b"0") if option == b"syscont-mode" else (b"", b"true", b"1")
+            require(value.lower() in allowed, "sysbox")
+            application[option] = True
+        if option in (b"disable-idmapped-mount", b"disable-ovfs-on-idmapped-mount",
+                      b"disable-rootfs-cloning"):
+            require(value.lower() in (b"false", b"0"), "sysbox")
+    require(all(application.values()), "sysbox")
+    marker = "Overlayfs on ID-mapped mounts supported by kernel:"
+    evidence = output("journalctl", "--boot=0", "--no-pager", "--quiet",
+                      "--output=cat", "--lines=1", "--grep=" + marker,
+                      "_SYSTEMD_INVOCATION_ID=" + invocation)
+    require(re.search(re.escape(marker) + r" yes\b", evidence), "idmapped-overlay")
+    return dict(kernel=".".join(kernel.groups()), driver=info["Driver"],
+                runtime=docker["runtime"], idmappedOverlay=True)
+
+
+def check(path):
+    try:
+        config = json.loads(path.read_text())
+        return config, profile(config)
+    except Incompatible:
+        raise
+    except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError):
+        raise Incompatible("probe") from None
+
+
+def enroll(job, server, report, public=None):
+    client = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), NoRedirect(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    payload = dict(worker=job["worker"], serverId=server, profile=report)
+    if public is not None:
+        payload["publicKey"] = public
+    request = urllib.request.Request(job["url"], json.dumps(payload).encode(), {
+        "Content-Type": "application/json",
+        "X-Operator-Bootstrap": job["secret"],
+    })
+    for attempt in range(120):
+        try:
+            with client.open(request, timeout=15) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code == 422:
+                raise SystemExit("OpenStack worker profile rejected") from None
+            if error.code not in (403, 429, 502, 503, 504):
+                raise
+        except urllib.error.URLError:
+            pass
+        time.sleep(3)
+    raise RuntimeError("Enrollment timed out")
+
+
+def main():
+    os.umask(0o077)
+    directory = Path("/etc/operator")
+    template = directory / "template.json"
+    if sys.argv[1] in ("--check", "--check-config"):
+        path = template if sys.argv[1] == "--check" else directory / "config.yml"
+        print(json.dumps(check(path)[1]))
+        return
+    ticket = Path(sys.argv[1])
+    job = json.loads(ticket.read_text())
+    ticket.unlink()
+    if not job["url"].startswith("https://"):
+        raise ValueError("Enrollment requires TLS")
+    private = directory / "worker.key"
+    if private.exists():
+        raise ValueError("Refusing to overwrite an existing identity")
+    # Use the OpenStack datasource UUID, never one from an HTTP response.
+    server = Path("/var/lib/cloud/data/instance-id").read_text().strip()
+    try:
+        config, report = check(template)
+    except Incompatible as error:
+        # No worker key or certificate is needed to report a failed boot.
+        enroll(job, server, {"error": str(error)})
+        raise
+    subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1", "-out", private], check=True)
+    public = subprocess.check_output(["openssl", "pkey", "-in", private, "-pubout"])
+    result = enroll(job, server, report, public.decode())
+    (directory / "worker.pem").write_text(result["certificate"])
+    config["cluster"].update(id=job["worker"], pool=result["pool"],
+                             capacity=result["capacity"], port=result["port"])
+    (directory / "config.yml").write_text(json.dumps(config))
+    subprocess.run(["systemctl", "enable", "--now", "operator-worker.service"], check=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Incompatible as error:
+        raise SystemExit("Incompatible OpenStack worker: " + str(error)) from None

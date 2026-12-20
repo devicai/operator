@@ -1,6 +1,7 @@
 import { LinkPolicyService } from '../ingress/link-policy.service';
 import { UpdateLinkDto } from '../ingress/access.dto';
 import type { SandboxDocument } from '../schemas/sandbox.schema';
+import { withCapacityWait } from '../cluster/openstack/demand';
 import { IngressService } from '../ingress/ingress.service';
 import {
   Controller,
@@ -170,7 +171,10 @@ export class SandboxesController {
   @Post()
   @ApiOperation({ summary: 'Create sandbox' })
   async create(@Body() dto: CreateSandboxDto, @Req() req: any) {
-    return this.withAccess(await this.service.create(dto, req.extensionScope ?? {}));
+    const sandbox = await withCapacityWait(req, () =>
+      this.service.create(dto, req.extensionScope ?? {}),
+    );
+    return this.withAccess(sandbox);
   }
 
   @Post('by-binding/:bindingId/command')

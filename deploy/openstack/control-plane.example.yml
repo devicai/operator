@@ -1,0 +1,98 @@
+# Copy to config.yml on the control plane. Set the environment variables and
+# mount your certificates before use. Manual provisioning only until auto: true.
+server:
+  port: 3200
+  basePath: /api/v1
+runtime:
+  type: docker
+database:
+  provider: mongodb
+  uri: "${DATABASE_URI}"
+redis:
+  url: "${REDIS_URL}"
+auth:
+  enabled: true
+  strategy: api-key
+  apiKeys:
+    - name: backend
+      key: "${OPERATOR_API_KEY}"
+mcp:
+  enabled: false
+snapshots:
+  s3:
+    enabled: true
+    bucket: "${S3_BUCKET}"
+    region: "${S3_REGION}"
+    endpoint: "${S3_ENDPOINT}"
+    accessKeyId: "${S3_ACCESS_KEY_ID}"
+    secretAccessKey: "${S3_SECRET_ACCESS_KEY}"
+
+cluster:
+  role: control-plane
+  platform: linux/x64
+  workers: []
+  listen: "${OPERATOR_PRIVATE_BIND_ADDRESS}"
+  port: 9443
+  ca: /run/operator/worker-issuer.pem
+  cert: /run/operator/controller.pem
+  key: /run/operator/controller.key
+  openstack:
+    deployment: operator-lab
+    authUrl: https://auth.cloud.ovh.net/v3
+    projectId: "${OS_PROJECT_ID}"
+    enrollmentUrl: "${OPERATOR_ENROLLMENT_URL}"
+    issuerCert: /run/operator/worker-issuer.pem
+    issuerKey: /run/operator/worker-issuer.key
+    auto: false
+    minWorkers: 0
+    maxWorkers: 2
+    maxStartsPerHour: 10
+    maxHourlyEur: 0.20
+    bootSeconds: 600
+    minimumLifetimeSeconds: 900
+    cooldownSeconds: 300
+
+    # First eligible entry wins. Move a whole entry to change its priority.
+    # Rates and usable capacity are examples. Check regional IDs, image
+    # minimum disk size and access to the controller in every region.
+    priorities:
+      - region: GRA11
+        flavorName: d2-8
+        flavorId: "${GRA11_D2_8_ID}"
+        imageId: "${GRA11_IMAGE_ID}"
+        networkId: "${GRA11_NETWORK_ID}"
+        securityGroup: operator-workers
+        capacity: { cpus: 4, memoryMib: 6144, diskMib: 16384, slots: 4 }
+        hourlyEur: 0.0399
+      - region: SBG5
+        flavorName: d2-8
+        flavorId: "${SBG5_D2_8_ID}"
+        imageId: "${SBG5_IMAGE_ID}"
+        networkId: "${SBG5_NETWORK_ID}"
+        securityGroup: operator-workers
+        capacity: { cpus: 4, memoryMib: 6144, diskMib: 16384, slots: 4 }
+        hourlyEur: 0.0399
+      - region: RBX-A
+        flavorName: d2-8
+        flavorId: "${RBX_A_D2_8_ID}"
+        imageId: "${RBX_A_IMAGE_ID}"
+        networkId: "${RBX_A_NETWORK_ID}"
+        securityGroup: operator-workers
+        capacity: { cpus: 4, memoryMib: 6144, diskMib: 16384, slots: 4 }
+        hourlyEur: 0.0399
+      - region: GRA11
+        flavorName: c3-4
+        flavorId: "${GRA11_C3_4_ID}"
+        imageId: "${GRA11_IMAGE_ID}"
+        networkId: "${GRA11_NETWORK_ID}"
+        securityGroup: operator-workers
+        capacity: { cpus: 2, memoryMib: 3072, diskMib: 16384, slots: 2 }
+        hourlyEur: 0.0484
+      - region: GRA11
+        flavorName: c3-8
+        flavorId: "${GRA11_C3_8_ID}"
+        imageId: "${GRA11_IMAGE_ID}"
+        networkId: "${GRA11_NETWORK_ID}"
+        securityGroup: operator-workers
+        capacity: { cpus: 4, memoryMib: 6144, diskMib: 49152, slots: 4 }
+        hourlyEur: 0.0940

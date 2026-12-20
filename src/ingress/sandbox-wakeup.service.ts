@@ -1,4 +1,5 @@
 import { resolveAccess } from './access-policy';
+import { CapacityPending } from '../cluster/openstack/demand';
 import { RUNTIME_PROVIDER, RuntimeProvider } from '../runtime/runtime-provider.interface';
 import { Grant, matchesRoute } from './signed-access';
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
@@ -99,9 +100,15 @@ export class SandboxWakeupService {
     return this.config.ingress?.autoRestart !== false;
   }
 
+  private get bootSeconds(): number {
+    const cluster = this.config.cluster;
+    return cluster?.role === 'control-plane' && cluster.openstack?.auto
+      ? cluster.openstack.bootSeconds : 0;
+  }
+
   get timeoutSeconds(): number {
     return (
-      this.config.ingress?.autoRestartTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS
+      this.config.ingress?.autoRestartTimeoutSeconds ?? (DEFAULT_TIMEOUT_SECONDS + this.bootSeconds)
     );
   }
 
@@ -111,7 +118,7 @@ export class SandboxWakeupService {
 
   private get claimSeconds(): number {
     return (
-      this.config.ingress?.autoRestartClaimSeconds ?? DEFAULT_CLAIM_SECONDS
+      this.config.ingress?.autoRestartClaimSeconds ?? (DEFAULT_CLAIM_SECONDS + this.bootSeconds)
     );
   }
 
@@ -170,6 +177,7 @@ export class SandboxWakeupService {
     const started = Date.now();
     const startedAt = new Date(started).toISOString();
 
+    let capacitySince: number | undefined;
     for (;;) {
       try {
         const { sandboxId } = await this.restorer!(
@@ -188,6 +196,18 @@ export class SandboxWakeupService {
       } catch (err) {
         const message = (err as Error).message ?? 'restore failed';
         const waited = Date.now() - started;
+
+        if (err instanceof CapacityPending) {
+          capacitySince ??= Date.now();
+          if (Date.now() - capacitySince < this.bootSeconds * 1000) {
+            await this.registry.noteWakeupWaiting(
+              subdomain, snapshot.snapshotId, startedAt,
+              'Waiting for an OpenStack worker to become ready.', this.claimSeconds,
+            ).catch(() => undefined);
+            await delay(5000);
+            continue;
+          }
+        }
 
         // A save in progress is the normal aftermath of the previous session
         // expiring: it is writing back exactly the state this visitor is about

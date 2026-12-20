@@ -21,7 +21,7 @@ import { isImageAllowed } from '../runtime/admission.util';
 import { ShellCommandTimeoutError } from '../runtime/runtime-provider.interface';
 import { WorkerConfig, tlsOptions } from './config';
 import { WorkerStatus, add, empty, fits, placement } from './placement';
-import { collect, reply } from './wire';
+import { collect, receiveWindow, reply, setReceiveWindow } from './wire';
 import { Volume, measureBlob, withCaptureFile } from './volume';
 import { RestoreCache } from './restore-cache';
 
@@ -75,6 +75,7 @@ class Worker {
     );
     return queued;
   }
+  private retired = false;
   private nextCacheRefresh = 0;
   private lastContact = 0;
   private readonly incarnation = randomUUID();
@@ -128,6 +129,7 @@ class Worker {
     }
     return {
       captureVersion: 2,
+      dockerRuntime: this.config.runtime.docker?.runtime ?? 'sysbox-runc',
       id: this.c.id,
       volume: this.volume.pin.volume,
       platform: process.platform + '/' + process.arch,
@@ -135,7 +137,7 @@ class Worker {
       capacity: this.c.capacity,
       used,
       freeDiskMib: quantity(fs.bavail * fs.bsize),
-      draining: this.c.draining,
+      draining: this.c.draining || this.retired,
       incarnation: this.incarnation,
       ...(this.cache && {
         cacheKeys: this.cache.keys(),
@@ -180,8 +182,9 @@ class Worker {
       await this.launch(cfg, id);
       return true;
     } catch {
-      // A prune or base retag between lookup and create is a cold miss.
+      // Never publish a failed restore or route other requests to this image.
       await this.runtime.remove(cfg.name);
+      await this.cache?.invalidate(id);
       return false;
     }
   }
@@ -343,6 +346,19 @@ class Worker {
     }
     if (Date.now() - this.lastContact >= 15000)
       throw Error('Expired worker session');
+    if (op === 'retire') {
+      // Serialize against create, start and restore. Exited containers may
+      // still contain the only recoverable copy of a session.
+      return this.serialize(async () => {
+        const empty = !this.staging.size && !(await this.inventory()).length;
+        if (empty) this.retired = true;
+        reply(stream, {
+          empty,
+          volume: this.volume.pin.volume,
+          incarnation: this.incarnation,
+        });
+      });
+    }
     if (op === 'list') {
       return reply(
         stream,
@@ -590,8 +606,12 @@ export function startWorker(config: ModuleConfig, c: WorkerConfig) {
       if (socket.alpnProtocol !== 'operator/1') return socket.destroy();
       socket.setTimeout(0);
       const session = performServerHandshake(socket, {
-        settings: { maxConcurrentStreams: 128 },
+        settings: {
+          maxConcurrentStreams: 128,
+          initialWindowSize: receiveWindow,
+        },
       });
+      setReceiveWindow(session);
       session.setTimeout(18000, () => session.destroy());
       session.on('error', () => session.destroy());
       session.on('stream', (stream, headers) => {

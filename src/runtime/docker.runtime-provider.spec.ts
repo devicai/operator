@@ -207,7 +207,7 @@ describe('DockerRuntimeProvider', () => {
       expect(createContainer.mock.calls[0][0].HostConfig.NetworkMode).toBe('none');
     });
 
-    function execableContainer() {
+    function execableContainer(exitCode = 0) {
       const fake = fakeContainer();
       return {
         ...fake,
@@ -220,7 +220,7 @@ describe('DockerRuntimeProvider', () => {
               if (e === 'end' || e === 'close') setImmediate(cb);
             },
           }),
-          inspect: jest.fn().mockResolvedValue({ ExitCode: 0 }),
+          inspect: jest.fn().mockResolvedValue({ ExitCode: exitCode }),
         }),
         modem: { demuxStream: jest.fn() },
       } as any;
@@ -375,6 +375,31 @@ describe('DockerRuntimeProvider', () => {
         expect(legacy.start).not.toHaveBeenCalled();
         expect(legacy.remove).not.toHaveBeenCalled();
       });
+    });
+
+    it.each([
+      [1, true, false],
+      [0, false, false],
+      [0, true, true],
+    ] as const)('checks cached startup with exit=%i running=%s', async (code, running, ok) => {
+      const owner = 'test-owner';
+      const labels = { 'operator.restore.owner': owner, 'operator.restore.base': 'base' };
+      getImage.mockImplementation((id) => ({
+        inspect: async () => id === 'cached'
+          ? { Id: 'cached', Config: { Labels: labels } }
+          : { Id: 'base' },
+      }));
+      const container = execableContainer(code);
+      container.inspect.mockResolvedValue({ State: { Running: running } });
+      createContainer.mockResolvedValue(container);
+      const provider = await buildProvider();
+      const result = provider.create({
+        name: 'cached-boot', image: 'node:24', workdir: '/workspace',
+        cpus: 1, memoryMib: 384, env: {}, ports: {},
+        allocation: { owner, diskMib: 512 },
+      }, 'cached');
+      if (ok) await expect(result).resolves.toBeDefined();
+      else await expect(result).rejects.toThrow('startup check');
     });
 
     it('respects hardening.readOnlyRootfs and inlines a seccomp profile file', async () => {

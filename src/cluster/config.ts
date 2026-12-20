@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
+import { capacity, openstack, targets } from './openstack/settings';
 import type { ModuleConfig } from '../config/config.types';
 
 const file = z.string().refine(isAbsolute);
@@ -21,7 +22,8 @@ const cluster = z.discriminatedUnion('role', [
       ...common,
       role: z.literal('control-plane'),
       listen: z.string().min(1).default('127.0.0.1'),
-      workers: z.array(id).nonempty(),
+      workers: z.array(id),
+      openstack: openstack.optional(),
       platform: z.enum(['linux/x64', 'linux/arm64']).default('linux/x64'),
       diskMibPerSandbox: positive.default(512),
     })
@@ -41,14 +43,7 @@ const cluster = z.discriminatedUnion('role', [
         })
         .strict()
         .optional(),
-      capacity: z
-        .object({
-          cpus: positive,
-          memoryMib: positive,
-          diskMib: positive,
-          slots: positive,
-        })
-        .strict(),
+      capacity,
     })
     .strict(),
 ]);
@@ -122,6 +117,21 @@ export function validateCluster(config: ModuleConfig) {
       );
     if (config.traffic?.egress)
       throw Error('Configure traffic.egress on every worker');
+    if (!c.workers.length && !c.openstack)
+      throw Error('A static cluster needs at least one worker');
+    if (c.openstack) {
+      if (
+        !s?.s3?.enabled ||
+        targets(c.openstack).some(
+          (t) => c.diskMibPerSandbox > t.capacity.diskMib,
+        )
+      )
+        throw Error(
+          'OpenStack workers require S3 and sufficient disk capacity',
+        );
+      if (c.workers.some((id) => /^os-[a-f0-9]{24}$/.test(id)))
+        throw Error('Reserved OpenStack worker identity');
+    }
     if (new Set(c.workers).size !== c.workers.length)
       throw Error('Duplicate worker identity');
   }
