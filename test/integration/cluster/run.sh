@@ -66,6 +66,9 @@ const s=require("tls").connect({host,servername:host,port:9443,ALPNProtocols:["o
 s.on("data",()=>process.exit(1));s.on("error",()=>{});s.on("close",()=>{if(!connected)process.exit(1);console.log("PASS unknown worker identity refused");process.exit(0)});setTimeout(()=>process.exit(1),4000);'
 bash "$D/role.sh" a
 bash "$D/role.sh" b
+if [[ ${QA_RESTORE_POLICY:-always} == adaptive ]]; then
+  phase adaptive
+fi
 phase setup
 docker rm -f "$P-a" >/dev/null
 phase offline

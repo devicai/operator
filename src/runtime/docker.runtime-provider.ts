@@ -271,6 +271,8 @@ export class DockerRuntimeProvider implements RuntimeProvider {
   }
 
   async create(cfg: RuntimeSandboxConfig, cachedId?: string): Promise<RuntimeSandbox> {
+    const restore = cfg.restore;
+    const t0 = performance.now();
     await this.ensureDaemonInfo();
     const requested = Object.entries(cfg.env).map(([k, v]) => `${k}=${v}`);
     const env = this.hardening.sysboxApplicationMode
@@ -307,6 +309,8 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       }
     }
 
+    const networkStart = performance.now();
+    if (restore) restore.timings.admissionMs = Math.round(networkStart - t0);
     let networkMode = this.networkFor(cfg);
     if (
       (this.ingressEnabled || filtered) &&
@@ -348,6 +352,8 @@ export class DockerRuntimeProvider implements RuntimeProvider {
         throw err;
       }
     }
+    const createStart = performance.now();
+    if (restore) restore.timings.networkMs = Math.round(createStart - networkStart);
     try {
       const container = await this.docker.createContainer({
         name: cfg.name,
@@ -394,26 +400,62 @@ export class DockerRuntimeProvider implements RuntimeProvider {
         },
       });
 
-      if (this.hardening.sysboxApplicationMode) {
-        try {
+      const start = performance.now();
+      if (restore) restore.timings.containerMs = Math.round(start - createStart);
+      try {
+        if (this.hardening.sysboxApplicationMode) {
           checkApplicationContainer(await container.inspect(), this.hardening);
-          await container.start();
-        } catch (err) {
-          await container.remove({ force: true, v: true }).catch(() => undefined);
-          if (this.ingressEnabled && cfg.networkPolicy !== 'deny-all') {
-            await this.removeIsolatedNetwork(networkMode);
-          }
-          throw err;
         }
-      } else {
-        await container.start();
+        // The proxy is already running. Attaching it to this private bridge
+        // does not publish an ingress route. Wait for both operations even on
+        // failure so a late connect cannot race removal of the network.
+        const launch = performance.now();
+        const connect = restore?.parallelIngress && !filtered && !cfg.browserEnabled &&
+          this.ingressEnabled && this.selfContainerId && cfg.networkPolicy !== 'deny-all';
+        const startContainer = async () => {
+          await container.start();
+          if (restore) restore.timings.startMs = Math.round(performance.now() - launch);
+        };
+        if (connect && restore) {
+          const [running, attached] = await Promise.allSettled([
+            startContainer(),
+            this.connectProxy(cfg.name).then(ok => {
+              restore.timings.attachMs = Math.round(performance.now() - launch);
+              return ok;
+            }),
+          ]);
+          if (running.status === 'rejected') throw running.reason;
+          // A failed early connection will be retried by ordinary publication.
+          restore.ingressAttached = attached.status === 'fulfilled' && attached.value;
+        } else {
+          await startContainer();
+        }
+      } catch (err) {
+        await container.remove({ force: true, v: true }).catch(() => undefined);
+        if (!filtered && this.ingressEnabled && cfg.networkPolicy !== 'deny-all') {
+          await this.removeIsolatedNetwork(networkMode);
+        }
+        throw err;
       }
 
       const sandbox = this.cacheSandbox(cfg.name, container);
-      // Make sure the workdir exists. Some images ship without /workspace.
+      const setupStart = performance.now();
+      if (restore && !cachedId && !cfg.browserEnabled && !this.hardening.readOnlyRootfs &&
+          isAbsolute(cfg.workdir)) {
+        // Docker creates WorkingDir. Only elide the extra exec when Docker
+        // confirms the effective user, workdir, and a live, unmounted rootfs.
+        const info = await container.inspect();
+        if (!info.State.Running) throw new Error('Restore container exited during startup');
+        const user = info.Config?.User;
+        if ((user === '' || user === '0' || user === '0:0') &&
+            info.Config.WorkingDir === cfg.workdir && info.Mounts?.length === 0) {
+          sandbox.rootArchive = true;
+          restore.timings.setupMs = Math.round(performance.now() - setupStart);
+          return sandbox;
+        }
+      }
       const setup = await sandbox.exec(`mkdir -p ${shellEscape(cfg.workdir)}`);
-      // A cached image can pass Docker's start call and immediately exit.
-      // Let the worker fall back to the verified archive before publication.
+      if (restore) restore.timings.setupMs = Math.round(performance.now() - setupStart);
       if (cachedId && (setup.code !== 0 || !(await container.inspect()).State.Running)) {
         throw new Error('Cached restore image failed its startup check');
       }
@@ -583,7 +625,11 @@ export class DockerRuntimeProvider implements RuntimeProvider {
   }
 
   async attachLocal(name: string): Promise<void> {
-    if (!this.ingressEnabled || !this.selfContainerId) return;
+    await this.connectProxy(name);
+  }
+
+  private async connectProxy(name: string): Promise<boolean> {
+    if (!this.ingressEnabled || !this.selfContainerId) return false;
     const networkName = isolatedNetworkName(name);
     try {
       const network = this.docker.getNetwork(networkName);
@@ -591,18 +637,19 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       this.logger.debug(
         `Connected self container ${this.selfContainerId} to ${networkName}`,
       );
+      return true;
     } catch (err: any) {
-      // Status 403 from Docker means already connected — treat as no-op.
-      if (err.statusCode === 403) return;
+      if (err.statusCode === 403) return false;
       if (err.statusCode === 404) {
         this.logger.warn(
           `Cannot attach to ${networkName}: network does not exist`,
         );
-        return;
+        return false;
       }
       this.logger.warn(
         `attachLocal(${name}) failed: ${(err as Error).message}`,
       );
+      return false;
     }
   }
 
@@ -1141,6 +1188,7 @@ interface DockerSandboxContext {
 }
 
 class DockerSandbox implements RuntimeSandbox {
+  rootArchive?: boolean;
   /**
    * Lazily-opened persistent shell session. Created by openShell() on first
    * call and reused for subsequent ones. Cleared automatically when the shell

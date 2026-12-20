@@ -59,6 +59,7 @@ import {
   RUNTIME_PROVIDER,
   RuntimeProvider,
   RuntimeSandbox,
+  RestoreStartup,
 } from '../runtime/runtime-provider.interface';
 import {
   buildExcludeMatcher,
@@ -1023,6 +1024,7 @@ export class SnapshotsService implements OnModuleInit {
     scope: ExtensionScope,
     options: { skipMemoryCheck: boolean; hotReserved: boolean },
   ): Promise<RestoreResult> {
+    const requested = performance.now();
     checkLinkMode(this.config.ingress, dto.ingressAccess);
     const snapshot = await this.findById(snapshotId, scope);
 
@@ -1213,7 +1215,14 @@ export class SnapshotsService implements OnModuleInit {
     // per restore rather than cached: the image may have been evicted to keep
     // the cache under its cap, or pruned out of band.
     let artifact: Promise<ArtifactLease> | undefined;
-    const timing:Record<string,number|string> = {};
+    const timing: Record<string, number | string> = {
+      preflightMs: Math.round(restoreStarted - requested),
+    };
+    const startup: RestoreStartup = {
+      timings: {},
+      parallelIngress: !allocation && !options.hotReserved &&
+        this.config.snapshots?.parallelIngress === true && !!this.ingressService?.isEnabled(),
+    };
     const acquire = async () => {
       const start = performance.now();
       const lease = await this.acquireArtifact(snapshot);
@@ -1257,14 +1266,22 @@ export class SnapshotsService implements OnModuleInit {
         }
         // Overlap cold downloads with container creation. Observe rejection
         // immediately, then await it before unpacking or publishing the route.
-        if (!allocation?.cacheKey) {
-          artifact = acquire();
+        const download = () => {
+          artifact ??= acquire();
           void artifact.catch(() => undefined);
-        }
+        };
+        if (allocation?.cacheKey) {
+          startup.onCacheMiss = () => {
+            timing.missSignalMs = Math.round(performance.now() - restoreStarted);
+            download();
+          };
+        } else download();
       }
       allocatingRuntime = true;
       const beforeCreate = performance.now();
+      timing.reserveMs = Math.round(beforeCreate - restoreStarted);
       sandbox = await this.runtime.create({
+        restore: startup,
         name: containerName,
         image: fromImage ? snapshot.imageRef! : snapshot.image,
         browserEnabled: !!snapshot.browserEnabled,
@@ -1284,7 +1301,8 @@ export class SnapshotsService implements OnModuleInit {
       });
       timing.createMs = Math.round(performance.now()-beforeCreate);
       const hit = sandbox.restoreMode === 'hit';
-      timing.cache = hit ? 'hit' : 'bypass';
+      Object.assign(timing, startup.timings);
+      timing.cache = hit || fromImage ? 'hit' : 'bypass';
       if (!fromImage && !hit) {
         artifact ??= acquire();
         const {path} = await artifact;
@@ -1297,12 +1315,18 @@ export class SnapshotsService implements OnModuleInit {
           timing.commitMs = result.commitMs;
           timing.launchMs = result.createMs;
           timing.cache = result.built ? 'built' : 'fallback';
-          if(!result.built) await this.extractArtifact(sandbox,snapshot,sandboxId,path);
+          if (!result.built) {
+            // The final container can have a different effective user.
+            sandbox.rootArchive = false;
+            await this.extractArtifact(sandbox, snapshot, sandboxId, path);
+          }
         }
       } else if (fromImage) {
         await this.imageService.markUsed(snapshot);
       }
+      const registering = performance.now();
       await this.registry.register(sandboxId, containerName, ttlSeconds);
+      timing.registerMs = Math.round(performance.now() - registering);
       timing.totalMs = Math.round(performance.now()-restoreStarted);
 
       await this.sandboxRepo.updateById(
@@ -1311,7 +1335,7 @@ export class SnapshotsService implements OnModuleInit {
           $set: {
             status: SandboxStatus.RUNNING,
             'metadata.restoredFromImage': fromImage || hit || timing.cache === 'built',
-            ...(allocation && {'metadata.restoreTiming':timing}),
+            'metadata.restoreTiming': timing,
           },
         },
         scope,
@@ -1359,17 +1383,30 @@ export class SnapshotsService implements OnModuleInit {
     // changed about the boot path has already been skipped by the time it
     // lands. Running it here is the only point that behaves the same whether
     // the restore came from the image or the tarball.
+    const commandStart = performance.now();
     await this.runStartCommand(sandbox, snapshot, sandboxId);
+    timing.startCommandMs = Math.round(performance.now() - commandStart);
 
     const updated = await this.sandboxRepo.findById((sandboxDoc as any)._id.toString(), scope);
     // Hot-reserve sandboxes stay unpublished until they are claimed — the
     // claim path publishes them, and idle pool entries must not hold
     // public subdomains.
-    if (options.hotReserved) return { sandbox: updated!, attached: false };
-    return {
-      sandbox: await this.publishIfEnabled(updated!, scope),
-      attached: false,
-    };
+    const publishing = performance.now();
+    const ready = options.hotReserved
+      ? updated!
+      : await this.publishIfEnabled(updated!, scope, startup.ingressAttached);
+    timing.publishMs = Math.round(performance.now() - publishing);
+    timing.readyMs = Math.round(performance.now() - requested);
+    // Preserve totalMs (through registration) for existing cluster clients.
+    // The final telemetry write must never invalidate a successful restore.
+    await this.sandboxRepo.updateById(
+      (sandboxDoc as any)._id.toString(),
+      { $set: { 'metadata.restoreTiming': timing } },
+      scope,
+    ).catch(() => this.logger.warn('Restore timing update failed'));
+    if (ready?.metadata) ready.metadata.restoreTiming = timing;
+    startup.onReady?.();
+    return { sandbox: ready, attached: false };
   }
 
   /**
@@ -1380,10 +1417,11 @@ export class SnapshotsService implements OnModuleInit {
   private async publishIfEnabled(
     sandbox: SandboxDocument,
     scope: ExtensionScope,
+    alreadyAttached = false,
   ): Promise<SandboxDocument> {
     if (!this.ingressService?.isEnabled()) return sandbox;
     try {
-      const result = await this.ingressService.publish(sandbox);
+      const result = await this.ingressService.publish(sandbox, alreadyAttached);
       if (!result) return sandbox;
       await this.sandboxRepo.updateById(
         (sandbox as any)._id.toString(),
@@ -2812,6 +2850,8 @@ export class SnapshotsService implements OnModuleInit {
     return [
       '(',
       'set -e',
+      // A stream cannot be rewound for the non-root verification pass.
+      ...(archive === '-' ? ['[ "$(id -u)" = 0 ] || exit 67'] : []),
       `cd ${sh(destination)}`,
       // Root can restore directory metadata directly. Minimal images may use
       // BusyBox tar, which does not provide GNU's exact member exclusions.
@@ -2842,7 +2882,8 @@ export class SnapshotsService implements OnModuleInit {
     sandboxId: string,
     onDiskPath: string,
   ): Promise<void> {
-    if (sandbox.extractArchive && (await sandbox.exec('id -u')).stdout.trim() === '0') {
+    if (sandbox.extractArchive &&
+        (sandbox.rootArchive || (await sandbox.exec('id -u')).stdout.trim() === '0')) {
       return sandbox.extractArchive(this.extractCommand('-', workdir, '-xzf'), onDiskPath);
     }
     const guestTarPath = `${workdir}/.devic-runtime-restore-${sandboxId}.tar.gz`;
@@ -2882,7 +2923,8 @@ export class SnapshotsService implements OnModuleInit {
 
     // Non-root restores may need a second tar pass to verify directory
     // ownership and read-only files, so retain the seekable path for them.
-    if (sandbox.extractArchive && (await sandbox.exec('id -u')).stdout.trim() === '0') {
+    if (sandbox.extractArchive &&
+        (sandbox.rootArchive || (await sandbox.exec('id -u')).stdout.trim() === '0')) {
       await sandbox.extractArchive(
         this.extractCommand('-', '/', codec === 'gzip' ? '-xzpf' : '-xpf'),
         onDiskPath,

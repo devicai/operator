@@ -46,6 +46,9 @@ it('keeps standalone opt-in free and rejects partial or unsafe roles', () => {
   expect(() => validateCluster(config(cp, base))).not.toThrow();
   for (const c of [
     config({ role: 'typo' }),
+    config({ ...cp, restorePolicy: 'typo' }, base),
+    config({ ...cp, preferLowLatency: 'true' }, base),
+    config(undefined, { snapshots: { parallelIngress: 'true' } }),
     config(cp),
     config({ ...cp, workers: ['a', 'a'] }, base),
     config(cp, { ...base, hotPool: { enabled: true } }),
@@ -124,4 +127,19 @@ it('commits immutable verified data and rejects wrong volumes, paths and partial
   } finally {
     await rm(root, { force: true, recursive: true });
   }
+});
+
+describe('optional restore latency tie breaker', () => {
+  const policy = { ...cp, preferLowLatency: true };
+  const a = { ...worker('a'), launchMs: 2000 };
+  const b = { ...worker('b'), launchMs: 200 };
+  it('uses latency only on equally loaded snapshot candidates', () => {
+    expect(rank(cp, [a, b], need, undefined, 'v1')).toBe(a);
+    expect(rank(policy, [a, b], need)).toBe(a);
+    expect(rank(policy, [a, b], need, undefined, 'v1')).toBe(b);
+    expect(rank(policy, [a, { ...b, used: need }], need, undefined, 'v1')).toBe(a);
+    expect(rank(policy, [{ ...a, cacheKeys: ['v1'] }, b], need, undefined, 'v1')?.id).toBe('a');
+    expect(rank(policy, [a, b], need, { workerId: 'a', volume: a.volume }, 'v1')).toBe(a);
+    expect(rank(policy, [a, { ...b, draining: true }], need, undefined, 'v1')).toBe(a);
+  });
 });

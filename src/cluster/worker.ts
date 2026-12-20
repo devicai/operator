@@ -24,6 +24,7 @@ import { WorkerStatus, add, empty, fits, placement } from './placement';
 import { collect, receiveWindow, reply, setReceiveWindow } from './wire';
 import { Volume, measureBlob, withCaptureFile } from './volume';
 import { RestoreCache } from './restore-cache';
+import type { RestoreStartup } from '../runtime/runtime-provider.interface';
 
 const createSchema = z
   .object({
@@ -37,6 +38,7 @@ const createSchema = z
     networkPolicy: z.enum(['allow-all', 'deny-all']).optional(),
     exposedHttpPort: z.number().int().min(1).max(65535).optional(),
     browserEnabled: z.boolean().optional(),
+    restore: z.enum(['build', 'lookup']).optional(),
     // A list (including an empty one) marks a cache-only allocation.
     prewarm: z
       .array(z.string().regex(/^[a-f0-9]{64}$/))
@@ -48,6 +50,10 @@ const createSchema = z
       .optional(),
   })
   .strict();
+type CreateRequest = z.infer<typeof createSchema> & {
+  startup?: RestoreStartup;
+  rootArchive?: boolean;
+};
 const log = new Logger('Worker');
 const label = 'devic-sandbox.worker';
 const quantity = (n: number) => Math.floor(n / 1048576);
@@ -59,7 +65,7 @@ class Worker {
   private readonly staging = new Map<
     string,
     {
-      cfg: z.infer<typeof createSchema>;
+      cfg: CreateRequest;
       base: string;
       container: string;
       detach?: () => void;
@@ -129,6 +135,7 @@ class Worker {
     }
     return {
       captureVersion: 2,
+      restoreVersion: 1,
       dockerRuntime: this.config.runtime.docker?.runtime ?? 'sysbox-runc',
       id: this.c.id,
       volume: this.volume.pin.volume,
@@ -166,18 +173,21 @@ class Worker {
       throw Error('Wrong owner');
     return meta;
   }
-  private launch(cfg: z.infer<typeof createSchema>, id?: string) {
-    return this.runtime.create(
+  private async launch(cfg: CreateRequest, id?: string) {
+    const box = await this.runtime.create(
       {
         ...cfg,
+        restore: cfg.startup,
         allocation: { owner: this.owner, diskMib: cfg.diskMib },
         ...(id && { baselineImage: cfg.image }),
       },
       id,
     );
+    cfg.rootArchive = box.rootArchive;
+    return box;
   }
 
-  private async cachedCreate(cfg: z.infer<typeof createSchema>, id: string) {
+  private async cachedCreate(cfg: CreateRequest, id: string) {
     try {
       await this.launch(cfg, id);
       return true;
@@ -189,7 +199,7 @@ class Worker {
     }
   }
 
-  private async prepare(cfg: z.infer<typeof createSchema>) {
+  private async prepare(cfg: CreateRequest) {
     if (this.cache && cfg.cacheKey && !cfg.browserEnabled) {
       const key = cfg.cacheKey;
       const base = await this.docker
@@ -211,8 +221,11 @@ class Worker {
           if (id && (await this.cachedCreate(cfg, id))) return 'hit';
           // Only one build per generation. Other cold readers still use the
           // ordinary verified archive without waiting for a slow commit.
-          if (![...this.staging.values()].some((s) => s.cfg.cacheKey === key)) {
-            await this.launch({ ...cfg, env: {}, networkPolicy: 'deny-all' });
+          if (cfg.restore !== 'lookup' &&
+              ![...this.staging.values()].some((s) => s.cfg.cacheKey === key)) {
+            cfg.startup?.onCacheMiss?.();
+            const temp = await this.launch({ ...cfg, env: {}, networkPolicy: 'deny-all' });
+            cfg.rootArchive = temp.rootArchive;
             const info = await this.inspect(cfg.name);
             if (!info || info.Image !== base.Id)
               throw Error('Base changed while staging');
@@ -227,6 +240,7 @@ class Worker {
       }
     }
     if (cfg.prewarm) throw Error('Cannot prewarm this image');
+    if (cfg.cacheKey) cfg.startup?.onCacheMiss?.();
     await this.launch(cfg);
     return undefined;
   }
@@ -278,7 +292,13 @@ class Worker {
   }
 
   private async allocate(payload: unknown, stream: ServerHttp2Stream) {
-    const cfg = createSchema.parse(payload);
+    const cfg: CreateRequest = createSchema.parse(payload);
+    if (cfg.restore) {
+      cfg.startup = {
+        timings: {},
+        onCacheMiss: () => stream.additionalHeaders({ ':status': 103, 'operator-cache': 'miss' }),
+      };
+    }
     this.checkName(cfg.name);
     if (
       !isImageAllowed(
@@ -297,6 +317,7 @@ class Worker {
     if (stream.destroyed) throw Error('Closed');
     try {
       const mode = await this.prepare(cfg);
+      if (cfg.startup) delete cfg.startup.onCacheMiss;
       if (mode === 'stage' && cfg.prewarm) {
         const session = stream.session;
         const stage = this.staging.get(cfg.name);
@@ -312,7 +333,9 @@ class Worker {
         stage.detach = () => session.off('close', cleanup);
       }
       if (stream.destroyed) throw Error('Closed');
-      reply(stream, mode ? { mode } : null);
+      reply(stream, cfg.startup
+        ? { mode, timings: cfg.startup.timings, rootArchive: cfg.rootArchive }
+        : mode ? { mode } : null);
     } catch (e) {
       this.staging.get(cfg.name)?.detach?.();
       this.staging.delete(cfg.name);

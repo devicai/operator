@@ -226,6 +226,8 @@ export interface LoggingConfig {
  * regenerable caches.
  */
 export interface SnapshotsConfig {
+  /** Attach the proxy to the dedicated bridge concurrently with local startup. */
+  parallelIngress?: boolean;
   /** Optional control-plane replication of portable Docker restore images. */
   prewarm?: boolean;
   minReplicas?: number;

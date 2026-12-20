@@ -43,6 +43,7 @@ YAML
 if [[ "$role" == cp ]];then
 cat >>cp.yml <<YAML
   role: control-plane
+  restorePolicy: ${QA_RESTORE_POLICY:-always}
   listen: 0.0.0.0
   platform: linux/$arch
   workers: [$P-a, $P-b]

@@ -101,3 +101,12 @@ The streamed zstd archive was about 2.2 KiB larger on this sample. The staged pa
 ## Isolation checklist
 
 Run untrusted workloads on dedicated, patched workers. Prefer a separate guest kernel for stronger tenant isolation. Keep runtime sockets, cloud credentials and host mounts outside the guest. Restrict images to reviewed repositories and immutable digests, set memory, process and disk caps, and validate seccomp and AppArmor on each host. An explicitly configured invalid seccomp file now prevents startup. See [runtime hardening](../security/README.md) and [the multi-host design](control-plane.md). These controls reduce exposure. They cannot guarantee containment of every kernel or runtime vulnerability.
+
+
+## On-demand Docker startup
+
+When Docker confirms a running root container with the requested absolute working directory, no mounts and a writable root filesystem, a restore can rely on Docker's working directory creation. Streaming extraction checks the UID inside the same process before running tar. The browser, non-root restore paths and worker cache health checks retain their separate setup. An existing directory alone does not establish write access for a different UID.
+
+Set `snapshots.parallelIngress: true` to try overlapping local proxy attachment and Docker startup in standalone mode. This requires a containerized proxy on a dedicated sandbox bridge. It skips browser, filtered egress, denied network and hot reserve paths. The optional connection follows configured Sysbox profile checks. It does not publish an HTTP route. Normal publication waits for restoration, applies ownership and link rules, and retries an unsuccessful early connection. The default is false.
+
+See [restore measurements and distributed cache policy](control-plane.md#on-demand-restore-policies).

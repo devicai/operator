@@ -13,7 +13,17 @@ import type {
  * Higher-level services (sandboxes, snapshots, ttl, terminal) depend ONLY on this interface.
  */
 
+/** Process-local restore context. Never serialize callbacks on the worker link. */
+export interface RestoreStartup {
+  timings: Record<string, number>;
+  parallelIngress?: boolean;
+  ingressAttached?: boolean;
+  onCacheMiss?: () => void;
+  onReady?: () => void;
+}
+
 export interface RuntimeSandboxConfig {
+  restore?: RestoreStartup;
   allocation?: { owner: string; diskMib: number };
   browserEnabled?: boolean;
   name: string;
@@ -175,6 +185,8 @@ export type RuntimeStatus = 'running' | 'stopped' | 'unknown';
  * Active connection to a sandbox. Exec / fs operations go through this object.
  */
 export interface RuntimeSandbox {
+  /** Exact effective numeric root from Docker inspect. Still checked inside tar. */
+  rootArchive?: boolean;
   restoreMode?: 'hit' | 'stage';
   finishRestore?(): Promise<{built:boolean; commitMs:number; createMs:number}>;
   extractionMs?: number;

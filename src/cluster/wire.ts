@@ -53,6 +53,7 @@ export class Link {
     source?: Readable,
     duplex = false,
     headers?: (h: IncomingHttpHeaders) => void,
+    onCacheMiss?: () => void,
   ) {
     if (this.session.destroyed || this.session.closed) throw new Unavailable();
     const stream = this.session.request(
@@ -70,6 +71,11 @@ export class Link {
       { endStream: false },
     );
     stream.on('error', () => {});
+    // A worker can report a confirmed miss before its final create response.
+    // Older peers simply omit this informational HTTP/2 header.
+    if (onCacheMiss) stream.once('headers', (h) => {
+      if (h[':status'] === 103 && h['operator-cache'] === 'miss') onCacheMiss();
+    });
     stream.setTimeout(op === 'status' ? 4500 : 300000, () =>
       stream.destroy(new Error('Worker timeout')),
     );
@@ -107,9 +113,9 @@ export class Link {
       throw new Unavailable();
     }
   }
-  async rpc<T>(op: string, args: unknown = {}): Promise<T> {
+  async rpc<T>(op: string, args: unknown = {}, onCacheMiss?: () => void): Promise<T> {
     try {
-      return JSON.parse(await collect(await this.send(op, args))) as T;
+      return JSON.parse(await collect(await this.send(op, args, undefined, false, undefined, onCacheMiss))) as T;
     } catch (e) {
       if (e instanceof Unavailable) throw e;
       throw new Unavailable();

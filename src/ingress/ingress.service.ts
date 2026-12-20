@@ -206,7 +206,7 @@ export class IngressService implements OnModuleInit {
    * the ingress feature is disabled. Returns the publication metadata so the
    * caller can persist it on the sandbox doc.
    */
-  async publish(sandbox: SandboxDocument): Promise<PublishResult | null> {
+  async publish(sandbox: SandboxDocument, alreadyAttached = false): Promise<PublishResult | null> {
     if (sandbox.networkPolicy === 'deny-all') return null;
     if (!this.isEnabled()) return null;
     const cfg = this.requireConfig();
@@ -226,7 +226,7 @@ export class IngressService implements OnModuleInit {
 
     // Allow the runtime to make the sandbox reachable from this process
     // (e.g. Docker connects the local container to the per-sandbox bridge).
-    if (this.runtime.attachLocal) {
+    if (this.runtime.attachLocal && !alreadyAttached) {
       try {
         await this.runtime.attachLocal(sandbox.name);
       } catch (err) {

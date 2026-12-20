@@ -3,6 +3,9 @@ import type { ControllerConfig, WorkerConfig } from './config';
 export type Capacity = WorkerConfig['capacity'];
 export interface WorkerStatus {
   captureVersion?: number;
+  restoreVersion?: number;
+  // Computed by the controller, never accepted from a heartbeat.
+  launchMs?: number;
   dockerRuntime?: 'sysbox-runc' | 'runc';
   cacheKeys?: string[];
   // Older workers can restore on demand but cannot stage an image alone.
@@ -56,6 +59,9 @@ export function rank(
     Math.max(...dimensions.map((k) => (w.used[k] + need[k]) / w.capacity[k]));
   const warm = (w: WorkerStatus) =>
     Number(!!key && !!w.cacheKeys?.includes(key));
+  // Give unmeasured peers an opportunity only after locality and load tie.
+  const latency = (w: WorkerStatus) =>
+    c.preferLowLatency && key ? (w.launchMs ?? -1) : 0;
   return workers
     .filter(
       (w) =>
@@ -67,7 +73,10 @@ export function rank(
     )
     .sort(
       (a, b) =>
-        warm(b) - warm(a) || score(a) - score(b) || a.id.localeCompare(b.id),
+        warm(b) - warm(a) ||
+        score(a) - score(b) ||
+        latency(a) - latency(b) ||
+        a.id.localeCompare(b.id),
     )[0];
 }
 export function workerName(w: Pin, id: string) {
