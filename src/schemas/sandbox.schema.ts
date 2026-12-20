@@ -20,6 +20,9 @@ export class Sandbox {
   @Prop({ type: String, enum: [...LINK_MODES], default: 'inherit' })
   ingressAccess?: LinkMode;
 
+  @Prop({ type: String, enum: ['allow-all', 'deny-all'], default: 'allow-all' })
+  networkPolicy?: 'allow-all' | 'deny-all';
+
   @ApiProperty({ default: false })
   @Prop({ default: false })
   browserEnabled?: boolean;

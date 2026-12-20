@@ -795,19 +795,12 @@ Tools exposed:
 
 Connect to `ws://host/ws/terminal` for interactive terminal sessions.
 
-> **This endpoint is not authenticated, and must not be exposed to a network
-> you do not trust.** The gateway registers a raw `ws.on('message')` handler
-> inside `handleConnection`, and Nest applies the global `ApiKeyGuard` to
-> *handlers*, so the guard never runs here: `auth.enabled: true` protects the
-> REST API and leaves this open. Attaching needs only a sandbox id, which is
-> public by construction — it is the label of the sandbox's own ingress
-> hostname — so anyone given a preview URL can open a root shell in it.
->
-> The bundled frontend therefore serves the UI but refuses `/ws/` (see
-> `frontend/nginx.conf`); it runs commands over the REST API instead. Reach the
-> terminal from a trusted network, against the API port directly. If you put
-> the API port behind a public proxy, terminate it there until the gateway
-> validates a key on connect.
+When API authentication is enabled, include the API key in the WebSocket
+handshake via `Authorization: Bearer` or `X-API-Key`. Include the same scope
+headers as for REST. Each attachment checks the sandbox in that scope. A
+signed application link grants no terminal access. Keep the API listener
+private when authentication is disabled. The bundled frontend continues to
+deny `/ws/` and sends commands through the REST API.
 
 ### Health
 
