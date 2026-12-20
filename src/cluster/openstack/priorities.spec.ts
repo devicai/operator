@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { loadConfig } from '../../config/config.loader';
 import { validateCluster } from '../config';
-import { openstack, targets } from './settings';
+import { launchOrder, openstack, projectedCost, targets } from './settings';
+import { Clouds } from './clouds';
 
 const common = {
   deployment: 'local',
@@ -88,4 +89,129 @@ it('loads the shipped YAML through the real loader and checks every disk reserva
   expect(list[2].networkId).toBe(env.RBX_A_NETWORK_ID);
   list[4].capacity.diskMib = 1;
   expect(() => validateCluster(c)).toThrow(/sufficient disk/);
+});
+
+const reserve = {
+  name: 'reserve',
+  authUrl: 'https://reserve.invalid/v3',
+  projectId: 'reserve',
+};
+const alternate = { ...machine, cloud: 'reserve' };
+const named = {
+  ...common,
+  clouds: [reserve],
+  priorities: [machine, alternate],
+};
+const billing = { bootSeconds: 60, minimumSeconds: 60, incrementSeconds: 60 };
+const rankByCost = { workSeconds: 3600 };
+
+it('allows matching region and flavor IDs on independent clouds only', () => {
+  expect(openstack.parse(named)).toBeDefined();
+  for (const entry of [
+    { ...named, clouds: [] },
+    { ...named, clouds: [reserve, reserve] },
+    { ...named, clouds: [{ ...reserve, name: 'default' }] },
+    { ...named, clouds: [{ ...reserve, name: 'RESERVE' }] },
+    { ...named, clouds: [{ ...reserve, authUrl: 'http://reserve.invalid' }] },
+    { ...named, clouds: [{ ...reserve, authUrl: 'missing' }] },
+    {
+      ...named,
+      clouds: [
+        {
+          name: 'reserve',
+          authUrl: common.authUrl + '/',
+          projectId: common.projectId,
+        },
+      ],
+    },
+    { ...named, clouds: [{ ...reserve, password: 'invalid' }] },
+    { ...named, priorities: [alternate, alternate] },
+    { ...named, priorities: [{ ...alternate, authUrl: reserve.authUrl }] },
+  ])
+    expect(openstack.safeParse(entry).success).toBe(false);
+});
+
+it('never fills in missing credentials from the primary cloud', () => {
+  const config = openstack.parse(named);
+  const credentials = { OS_USERNAME: 'user', OS_PASSWORD: randomUUID() };
+  expect(() => new Clouds(config, credentials)).toThrow(/Missing/);
+  expect(
+    () =>
+      new Clouds(config, {
+        ...credentials,
+        OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_ID: randomUUID(),
+      }),
+  ).toThrow(/Incomplete/);
+  const accounts = new Clouds(config, {
+    ...credentials,
+    OPERATOR_OS_RESERVE_USERNAME: 'user',
+    OPERATOR_OS_RESERVE_PASSWORD: randomUUID(),
+  });
+  expect(accounts.get('reserve').nova).not.toBe(accounts.get().nova);
+  expect(() => accounts.get('unconfigured')).toThrow(/Missing/);
+});
+
+it('compares projected bills without changing declaration order or charging cooldown twice', () => {
+  const c = openstack.parse({
+    ...named,
+    rankByCost,
+    minimumLifetimeSeconds: 7200,
+    cooldownSeconds: 300,
+    priorities: [
+      { ...machine, billing: { ...billing, incrementSeconds: 3600 } },
+      { ...alternate, billing: { ...billing, fixedEur: 0.01 } },
+      {
+        ...machine,
+        flavorId: 'third',
+        billing: { ...billing, minimumSeconds: 10800 },
+      },
+    ],
+  });
+  expect(launchOrder(c).map((o) => o.cloud ?? o.flavorId)).toEqual([
+    'reserve',
+    'small',
+    'third',
+  ]);
+  const list = targets(c);
+  expect(list.map((o) => o.cloud ?? o.flavorId)).toEqual([
+    'small',
+    'reserve',
+    'third',
+  ]);
+  expect(projectedCost(c, list[0])).toBeCloseTo(0.15);
+  expect(projectedCost(c, list[1])).toBeCloseTo((7260 / 3600) * 0.05 + 0.01);
+  expect(projectedCost(c, list[2])).toBeCloseTo(0.15);
+});
+
+it('requires explicit valid billing data for all cost-ranked options', () => {
+  for (const bad of [
+    undefined,
+    { ...billing, incrementSeconds: 0 },
+    { ...billing, fixedEur: -1 },
+    { ...billing, bootSeconds: -2 },
+    { ...billing, minimumSeconds: 0.5 },
+  ]) {
+    expect(
+      openstack.safeParse({
+        ...named,
+        rankByCost,
+        priorities: [
+          { ...machine, billing },
+          { ...alternate, billing: bad },
+        ],
+      }).success,
+    ).toBe(false);
+  }
+  expect(
+    openstack.safeParse({ ...named, rankByCost: { workSeconds: 0 } }).success,
+  ).toBe(false);
+  const c = openstack.parse({
+    ...common,
+    priorities: [
+      { ...machine, billing: { ...billing, fixedEur: 5 } },
+      { ...machine, flavorId: 'low', hourlyEur: 0.01, billing },
+    ],
+  });
+  expect(launchOrder(c)[0].flavorId).toBe('small');
+  expect(projectedCost(c, targets(c)[0])).toBeUndefined();
 });

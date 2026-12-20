@@ -42,6 +42,9 @@ let launches = 0,
   deletes = 0,
   job;
 const original = global.fetch;
+const multi = process.env.QA_AUTO_RETIRE === '1';
+const reserveSecret = unique(),
+  reserveToken = unique();
 async function eventually(fn, ms = 20000) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -60,16 +63,18 @@ async function port() {
 }
 
 async function cloud(url, opts) {
-  if (url === 'https://identity.invalid/v3/auth/tokens') {
+  const reserve = String(url).startsWith('https://reserve-');
+  const prefix = reserve ? 'reserve-' : '';
+  if (url === 'https://' + prefix + 'identity.invalid/v3/auth/tokens') {
     assert.equal(
       JSON.parse(opts.body).auth.identity.application_credential.secret,
-      secret,
+      reserve ? reserveSecret : secret,
     );
     return Response.json(
       {
         token: {
           expires_at: new Date(Date.now() + 3600000).toISOString(),
-          project: { id: 'qa' },
+          project: { id: reserve ? 'reserve' : 'qa' },
           catalog: [
             {
               type: 'compute',
@@ -77,19 +82,20 @@ async function cloud(url, opts) {
                 {
                   interface: 'public',
                   region: 'local',
-                  url: 'https://compute.invalid/v2',
+                  url: 'https://' + prefix + 'compute.invalid/v2',
                 },
               ],
             },
           ],
         },
       },
-      { headers: { 'x-subject-token': token } },
+      { headers: { 'x-subject-token': reserve ? reserveToken : token } },
     );
   }
-  if (!String(url).startsWith('https://compute.invalid/v2/'))
+  if (!String(url).startsWith('https://' + prefix + 'compute.invalid/v2/'))
     return original(url, opts);
-  assert.equal(opts.headers['X-Auth-Token'], token);
+  assert.equal(reserve, multi);
+  assert.equal(opts.headers['X-Auth-Token'], reserve ? reserveToken : token);
   const u = new URL(url);
   if (opts.method === 'POST') {
     launches++;
@@ -97,9 +103,15 @@ async function cloud(url, opts) {
     const id = randomUUID();
     const data = Buffer.from(server.user_data, 'base64').toString();
     assert(
-      ![secret, apiKey, admin, token, 'PRIVATE KEY'].some((k) =>
-        data.includes(k),
-      ),
+      ![
+        secret,
+        reserveSecret,
+        apiKey,
+        admin,
+        token,
+        reserveToken,
+        'PRIVATE KEY',
+      ].some((k) => data.includes(k)),
     );
     job = JSON.parse(JSON.parse(data.split('\n')[1]).write_files[0].content);
     workerId = job.worker;
@@ -212,9 +224,11 @@ async function run() {
     OS_APPLICATION_CREDENTIAL_ID: unique(),
     OS_APPLICATION_CREDENTIAL_SECRET: secret,
     OPERATOR_OPENSTACK_ADMIN_KEY: admin,
+    OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_ID: unique(),
+    OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_SECRET: reserveSecret,
   });
   global.fetch = cloud;
-  const multi = process.env.QA_AUTO_RETIRE === '1';
+  const billing = { bootSeconds: 30, minimumSeconds: 60, incrementSeconds: 1 };
   const local = {
     region: 'local',
     flavorId: 'test',
@@ -262,14 +276,24 @@ async function run() {
           projectId: 'qa',
           ...(multi
             ? {
+                clouds: [
+                  {
+                    name: 'reserve',
+                    authUrl: 'https://reserve-identity.invalid/v3',
+                    projectId: 'reserve',
+                  },
+                ],
+                rankByCost: { workSeconds: 3600 },
                 priorities: [
+                  { ...local, cloud: 'reserve', billing },
                   {
                     ...local,
+                    billing,
+                    hourlyEur: 0.05,
                     region: 'missing',
                     imageId: randomUUID(),
                     capacity: { ...local.capacity, slots: 1 },
                   },
-                  local,
                 ],
               }
             : local),
@@ -359,6 +383,19 @@ async function run() {
   const serverId = [...servers.keys()][0];
   assert.equal((await current()).priority, multi ? 2 : 1);
   assert.deepEqual((await current()).capacity, local.capacity);
+  assert.equal((await current()).cloud, multi ? 'reserve' : 'default');
+  if (multi) {
+    const plan = await api(route, undefined, 200, headers);
+    assert.equal(plan.selection, 'lowest-estimated-cost');
+    assert.deepEqual(
+      plan.priorities.map((p) => p.cloud),
+      ['default', 'reserve'],
+    );
+    assert.ok(plan.workers[0].projectedEur > 0.1);
+    console.log(
+      'PASS cross-cloud cost ranking and missing region before enrollment',
+    );
+  }
   const { publicKey, privateKey } = generateKeyPairSync('ec', {
     namedCurve: 'prime256v1',
   });

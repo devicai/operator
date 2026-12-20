@@ -11,17 +11,30 @@ import type { mongo } from 'mongoose';
 import type { ControllerRuntime } from '../controller';
 import { Capacity, dimensions, fits } from '../placement';
 import { digest, issue } from './enrollment';
-import { Nova, MissingRegion, ProviderError } from './nova';
+import { Clouds } from './clouds';
+import { MissingRegion, ProviderError } from './nova';
 import {
   compatibleWorker,
   failureReason,
   hostProfile,
   HostProfile,
 } from './profile';
-import { targets, type LaunchTarget, type OpenStackSettings } from './settings';
+import {
+  launchOrder,
+  projectedCost,
+  type LaunchTarget,
+  type OpenStackSettings,
+} from './settings';
 
 type Outcome = 'removed' | 'rejected';
-interface Attempt {
+interface Account {
+  // Absent on single-cloud records written before account pinning.
+  cloud?: string;
+  scope?: string;
+  projectedEur?: number;
+}
+interface Attempt extends Account {
+  project?: string;
   priority: number;
   region: string;
   flavorId: string;
@@ -41,7 +54,7 @@ type State =
   | 'deleting'
   | 'retrying'
   | Outcome;
-interface Host {
+interface Host extends Account {
   _id: string;
   deployment: string;
   project: string;
@@ -106,10 +119,25 @@ export class OpenStackPool {
     readonly c: OpenStackSettings,
     private readonly db: mongo.Db,
     private readonly runtime: ControllerRuntime,
-    private readonly nova: Nova,
+    private readonly clouds: Clouds,
   ) {
-    this.options = targets(c);
-    this.policy = digest(JSON.stringify(this.options));
+    this.options = launchOrder(c);
+    // A legacy controller stored just the ordered targets. Preserve that
+    // policy for in-flight single-cloud retries. With multiple accounts, pin
+    // even the destinations not attempted yet.
+    const priced = 'rankByCost' in c && c.rankByCost;
+    const scoped = 'clouds' in c && c.clouds?.length;
+    this.policy = digest(
+      JSON.stringify(
+        scoped || priced
+          ? this.options.map((o) => [
+              o,
+              clouds.get(o.cloud).scope,
+              projectedCost(c, o),
+            ])
+          : this.options,
+      ),
+    );
     this.hosts = db.collection<Host>('operator_openstack_workers', {
       writeConcern: { w: 'majority' },
     });
@@ -197,19 +225,27 @@ export class OpenStackPool {
         this.running = false;
       });
   }
-  private async active() {
-    const rows = await this.hosts.find(live).toArray();
+  private provider(h: Host) {
+    const target = this.option(h);
+    const client = this.clouds.get(h.cloud);
+    const legacy =
+      !h.scope && !h.cloud && !('clouds' in this.c && this.c.clouds?.length);
     if (
-      rows.some(
-        (h) =>
-          h.project !== this.c.projectId ||
-          h.region !== this.option(h).region ||
-          h.deployment !== this.c.deployment,
-      )
+      h.deployment !== this.c.deployment ||
+      h.project !== client.project ||
+      h.region !== target.region ||
+      (h.cloud ?? 'default') !== (target.cloud ?? 'default') ||
+      (!legacy && h.scope !== client.scope)
     )
       throw Error(
-        'Drain the existing OpenStack pool before changing project, region or deployment',
+        'Drain the existing OpenStack pool before changing cloud, project, region or deployment',
       );
+    return client.nova;
+  }
+
+  private async active() {
+    const rows = await this.hosts.find(live).toArray();
+    for (const h of rows) this.provider(h);
     return rows;
   }
   private async change(h: Host, values: Change) {
@@ -306,7 +342,7 @@ export class OpenStackPool {
       // Resolve the region before persisting a billable attempt. No POST was
       // sent if Keystone has no public compute endpoint for this region.
       try {
-        await this.nova.connect(option.region);
+        await this.clouds.get(option.cloud).nova.connect(option.region);
       } catch (e) {
         if (!(e instanceof MissingRegion)) throw e;
         missing = true;
@@ -332,11 +368,15 @@ export class OpenStackPool {
     previous?: Host,
   ): Promise<Host> {
     const secret = randomBytes(32).toString('hex');
+    const client = this.clouds.get(option.cloud);
     const h: Host = {
       ...intent,
       _id: previous?._id ?? 'os-' + randomBytes(12).toString('hex'),
       deployment: this.c.deployment,
-      project: this.c.projectId,
+      cloud: option.cloud ?? 'default',
+      project: client.project,
+      scope: client.scope,
+      projectedEur: projectedCost(this.c, option),
       region: option.region,
       target: option,
       priority,
@@ -351,6 +391,10 @@ export class OpenStackPool {
       h.history = [
         ...(previous.history ?? []),
         {
+          cloud: previous.cloud,
+          scope: previous.scope,
+          project: previous.project,
+          projectedEur: previous.projectedEur,
           priority: previous.priority!,
           region: previous.region,
           flavorId: this.option(previous).flavorId,
@@ -374,7 +418,7 @@ export class OpenStackPool {
 
     let serverId: string;
     try {
-      serverId = await this.nova.create(h, secret, option);
+      serverId = await this.provider(h).create(h, secret, option);
     } catch (e) {
       if (
         e instanceof ProviderError &&
@@ -448,7 +492,7 @@ export class OpenStackPool {
     return this.exclusive(async () => {
       const h = await this.hosts.findOne(check);
       if (!h || this.overdue(h)) throw new ForbiddenException();
-      const server = await this.nova.get(h);
+      const server = await this.provider(h).get(h);
       if (server?.status !== 'ACTIVE') throw new ServiceUnavailableException();
       // A failure report can retire only a never-admitted VM with a valid
       // one-use ticket and a matching Nova identity. Never trust a client ID alone.
@@ -543,7 +587,7 @@ export class OpenStackPool {
       return;
     }
     if (h.state === 'requested') {
-      const match = await this.nova.find(h);
+      const match = await this.provider(h).find(h);
       if (!match) {
         this.blocked.set(
           id,
@@ -582,7 +626,7 @@ export class OpenStackPool {
       const overdue = this.overdue(h);
       if (!overdue) {
         if (h.state !== 'booting') return;
-        const server = await this.nova.get(h);
+        const server = await this.provider(h).get(h);
         if (server?.status !== 'ERROR') return;
       }
       // Neither booting nor joining has ever been allowed placement.
@@ -651,7 +695,7 @@ export class OpenStackPool {
       h = await this.change(h, { state: 'deleting' });
     }
     if (h.state === 'deleting') {
-      if ((await this.nova.destroy(h)) === 'absent')
+      if ((await this.provider(h).destroy(h)) === 'absent')
         await this.complete(
           h,
           'removed',
@@ -735,6 +779,8 @@ export class OpenStackPool {
         : Math.max(0, (h.ended ?? Date.now()) - h.created);
     return {
       id: h._id,
+      cloud: h.cloud ?? 'default',
+      projectedEur: h.projectedEur ?? undefined,
       region: h.region,
       flavorId: h.target?.flavorId,
       flavorName: h.target?.flavorName,
@@ -742,6 +788,8 @@ export class OpenStackPool {
       priority: h.priority,
       fallbackStopped: h.fallbackStopped,
       previousAttempts: history.map((a) => ({
+        cloud: a.cloud ?? 'default',
+        projectedEur: a.projectedEur ?? undefined,
         priority: a.priority,
         region: a.region,
         flavorId: a.flavorId,
@@ -781,7 +829,13 @@ export class OpenStackPool {
     return {
       deployment: this.c.deployment,
       region: this.options[0].region,
+      selection:
+        'rankByCost' in this.c && this.c.rankByCost
+          ? 'lowest-estimated-cost'
+          : 'priority',
       priorities: this.options.map((o, i) => ({
+        cloud: o.cloud ?? 'default',
+        projectedEur: projectedCost(this.c, o),
         priority: i + 1,
         region: o.region,
         flavorId: o.flavorId,
