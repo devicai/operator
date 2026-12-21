@@ -394,3 +394,40 @@ test('a pending automatic retry stops when capacity has become available', async
   );
   assert.equal(posts.length, 1);
 });
+
+for (const mode of ['observe', 'proactive']) {
+  test('local first with ' + mode + ' forecasts preserves real demand and launch limits', async (t) => {
+    const { pool, posts, runtime } = lab(t, ['ACTIVE'], {
+      auto: true,
+      maxWorkers: 1,
+      maxStartsPerHour: 1,
+      forecast: { mode, horizonSeconds: 30, historyWindows: 2, minWindows: 2 },
+    });
+    const w = {
+      id: 'local',
+      capacity: { slots: 5, cpus: 10, memoryMib: 5120, diskMib: 4000 },
+      used: { slots: 4, cpus: 8, memoryMib: 4096, diskMib: 2048 },
+      freeDiskMib: 4096,
+    };
+    runtime.prewarmInventory = () => [w];
+    let clock = Date.now();
+    t.mock.method(Date, 'now', () => clock);
+    await pool.start();
+    await pool.reconcile();
+    for (let i = 0; i < 2; i++) {
+      runtime.onPortableStart(need);
+      runtime.onPortableStart(need);
+      clock += 30000;
+      await pool.reconcile();
+    }
+    const status = await pool.status();
+    assert.equal(status.forecast.recommend, true);
+    assert.equal(status.forecast.probabilityPercent, 100);
+    assert.equal(posts.length, mode === 'observe' ? 0 : 1);
+    if (mode === 'proactive') assert.equal(status.workers[0].predicted, true);
+    w.used.slots = 5;
+    for (let i = 0; i < 8; i++) assert.equal(runtime.requestCapacity(need), true);
+    await pool.reconcile();
+    assert.equal(posts.length, 1);
+  });
+}

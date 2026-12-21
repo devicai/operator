@@ -10,6 +10,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { mongo } from 'mongoose';
 import type { ControllerRuntime } from '../controller';
 import { Capacity, dimensions, fits } from '../placement';
+import { DemandForecast } from './forecast';
 import { digest, issue } from './enrollment';
 import { Nova, MissingRegion, ProviderError } from './nova';
 import {
@@ -52,6 +53,7 @@ interface Host {
   priority?: number;
   policy?: string;
   need?: Capacity;
+  predicted?: boolean;
   history?: Attempt[];
   outcome?: Outcome;
   failedBuild?: boolean;
@@ -70,7 +72,7 @@ interface Host {
   reason?: string;
 }
 type Change = Partial<Omit<Host, '_id'>>;
-type Intent = Pick<Host, 'request' | 'automatic' | 'need'>;
+type Intent = Pick<Host, 'request' | 'automatic' | 'need' | 'predicted'>;
 const live = { state: { $nin: ['removed', 'rejected'] as State[] } };
 const starting = (h: Host) =>
   ['requested', 'booting', 'joining', 'retrying'].includes(h.state);
@@ -93,6 +95,8 @@ export class OpenStackPool {
   private readonly idle = new Map<string, number>();
   private readonly blocked = new Map<string, string>();
   private readonly requests = new Map<string, Capacity>();
+  private readonly forecast?: DemandForecast;
+  private forecastArmed = true;
   private readonly options: LaunchTarget[];
   private readonly policy: string;
   private serial = Promise.resolve();
@@ -109,6 +113,7 @@ export class OpenStackPool {
     private readonly nova: Nova,
   ) {
     this.options = targets(c);
+    if (c.forecast) this.forecast = new DemandForecast(c.forecast);
     this.policy = digest(JSON.stringify(this.options));
     this.hosts = db.collection<Host>('operator_openstack_workers', {
       writeConcern: { w: 'majority' },
@@ -151,6 +156,8 @@ export class OpenStackPool {
     if (previous.some((h) => h.state === 'ready'))
       this.nextStart = Date.now() + 15000;
     if (this.c.auto) {
+      if (this.forecast)
+        this.runtime.onPortableStart = (need) => this.forecast!.record(need);
       this.runtime.onPlacement = (id, need) => {
         // Sessions shorter than one reconciliation tick also reset idle time.
         this.idle.delete(id);
@@ -182,6 +189,7 @@ export class OpenStackPool {
     clearInterval(this.timer);
     this.runtime.requestCapacity = undefined;
     this.runtime.onPlacement = undefined;
+    this.runtime.onPortableStart = undefined;
     await this.serial;
   }
 
@@ -237,13 +245,18 @@ export class OpenStackPool {
     return this.options[0];
   }
 
-  private async launch(request: string, automatic: boolean, need?: Capacity) {
+  private async launch(
+    request: string,
+    automatic: boolean,
+    need?: Capacity,
+    predicted?: boolean,
+  ) {
     const existing = await this.hosts.findOne({
       deployment: this.c.deployment,
       request,
     });
     if (existing) return existing;
-    return this.attempt({ request, automatic, need });
+    return this.attempt({ request, automatic, need, predicted });
   }
 
   // Count every POST in the rolling window, including failed attempts for the
@@ -266,7 +279,7 @@ export class OpenStackPool {
 
   private async attempt(intent: Intent | Host): Promise<Host> {
     const previous = '_id' in intent ? intent : undefined;
-    const { request, automatic, need } = intent;
+    const { request, automatic, need, predicted } = intent;
     const rows = (await this.active()).filter(
       (row) => row._id !== previous?._id,
     );
@@ -279,7 +292,15 @@ export class OpenStackPool {
     };
     if (previous && previous.policy !== this.policy)
       return stop('OpenStack priorities changed');
-    if (previous && automatic) {
+    if (
+      predicted &&
+      (!this.c.auto ||
+        this.c.forecast?.mode !== 'proactive' ||
+        rows.length ||
+        !this.forecast?.assess(this.runtime.prewarmInventory()).recommend)
+    )
+      return stop('Forecast no longer applies');
+    if (previous && automatic && !predicted) {
       if (!this.c.auto) return stop('Automatic scaling disabled');
       if (!need && !this.c.minWorkers) return stop('Minimum workers disabled');
       if (need && this.runtime.prewarmInventory().some((w) => fits(w, need)))
@@ -312,7 +333,25 @@ export class OpenStackPool {
         missing = true;
         continue;
       }
-      return this.submit({ request, automatic, need }, option, i + 1, previous);
+      // Capacity may have returned while the cloud connection was established.
+      if (
+        automatic &&
+        need &&
+        !predicted &&
+        this.runtime.prewarmInventory().some((w) => fits(w, need))
+      )
+        return stop('Capacity already available');
+      if (
+        predicted &&
+        !this.forecast?.assess(this.runtime.prewarmInventory()).recommend
+      )
+        return stop('Forecast no longer applies');
+      return this.submit(
+        { request, automatic, need, predicted },
+        option,
+        i + 1,
+        previous,
+      );
     }
     if (missing && !previous)
       throw new ServiceUnavailableException(
@@ -664,6 +703,11 @@ export class OpenStackPool {
   reconcile() {
     return this.exclusive(async () => {
       const rows = await this.active();
+      const forecast = this.forecast?.assess(this.runtime.prewarmInventory());
+      // A paid speculative launch is allowed once per pressure episode.
+      // Its own empty capacity must not re-arm the trigger.
+      if (!rows.length && forecast?.reason === 'capacity-available')
+        this.forecastArmed = true;
       let failed = false;
       const online = new Set(
         this.runtime
@@ -708,10 +752,24 @@ export class OpenStackPool {
             h.state === 'ready' &&
             workers.some((w) => w.id === h._id && !w.draining),
         ).length < this.c.minWorkers;
-      if (!deficit && !need) return;
+      const predict =
+        !deficit &&
+        !need &&
+        !active.length &&
+        this.forecastArmed &&
+        forecast?.mode === 'proactive' &&
+        forecast.recommend &&
+        !!forecast.lastRequest;
+      if (!deficit && !need && !predict) return;
       this.nextStart = Date.now() + 15000;
       try {
-        const h = await this.launch(randomUUID(), true, need);
+        if (predict) this.forecastArmed = false;
+        const h = await this.launch(
+          randomUUID(),
+          true,
+          predict ? forecast.lastRequest : need,
+          predict || undefined,
+        );
         this.error = h.state === 'rejected' ? h.reason : undefined;
       } catch (e) {
         this.error =
@@ -755,6 +813,7 @@ export class OpenStackPool {
       serverId: h.serverId,
       state: h.state,
       automatic: h.automatic,
+      ...(h.predicted && { predicted: true }),
       createdAt: new Date(history[0]?.created ?? h.created),
       attemptStartedAt: new Date(h.created),
       joinedAt: h.joined ? new Date(h.joined) : undefined,
@@ -791,6 +850,12 @@ export class OpenStackPool {
         hourlyEurPerFullSlot: money(o.hourlyEur / o.capacity.slots),
       })),
       auto: this.c.auto,
+      ...(this.forecast && {
+        forecast: {
+          ...this.forecast.assess(this.runtime.prewarmInventory()),
+          armed: this.forecastArmed,
+        },
+      }),
       maxWorkers: this.c.maxWorkers,
       minWorkers: this.c.minWorkers,
       maxHourlyEur: this.c.maxHourlyEur,

@@ -51,6 +51,7 @@ export class ControllerRuntime implements RuntimeProvider {
     }
   >();
   requestCapacity?: RequestCapacity;
+  onPortableStart?: (need: Capacity) => void;
   onPlacement?: (id: string, need: Capacity) => void;
 
   // Managed workers have random identities. A matching SAN alone cannot join.
@@ -101,7 +102,7 @@ export class ControllerRuntime implements RuntimeProvider {
   private readonly peers = new Map<string, Peer>();
   private readonly reservations = new Map<
     string,
-    { need: Capacity; deadline: number; cacheKey?: string; protect?: string[] }
+    { need: Capacity; deadline: number; portable?: boolean; cacheKey?: string; protect?: string[] }
   >();
   private readonly logger = new Logger('Controller');
   onPrewarmChange?: () => void;
@@ -254,11 +255,15 @@ export class ControllerRuntime implements RuntimeProvider {
       const managed = this.managed.get(id);
       if (!managed && !this.c.workers.includes(id)) continue;
       const used = { ...p.status.used };
+      let freeDiskMib = p.status.freeDiskMib;
       for (const [name, r] of this.reservations)
-        if (placement(name).workerId === id && r.deadline > Date.now())
+        if (placement(name).workerId === id && r.deadline > Date.now()) {
           add(used, r.need);
+          freeDiskMib = Math.max(0, freeDiskMib - r.need.diskMib);
+        }
       result.push({
         ...p.status,
+        freeDiskMib,
         launchMs: this.c.preferLowLatency ? p.latency.estimate() : undefined,
         used,
         draining:
@@ -346,6 +351,7 @@ export class ControllerRuntime implements RuntimeProvider {
     this.reservations.set(name, {
       need,
       deadline: Date.now() + 30000,
+      portable: !pin,
       cacheKey,
     });
     return { ...w, name, cacheKey };
@@ -411,10 +417,12 @@ export class ControllerRuntime implements RuntimeProvider {
         }
         restore.timings.workerMs = Math.round(elapsed);
         restore.onReady = () => {
+          if (r.portable) this.onPortableStart?.(r.need);
           if (r.cacheKey && this.c.restorePolicy === 'adaptive') this.demand.record(r.cacheKey);
           if (this.c.preferLowLatency && response?.mode !== 'stage') peer.latency.record(elapsed);
         };
       }
+      if (!restore && r.portable) this.onPortableStart?.(r.need);
       const box = new RemoteBox(peer.link, cfg.name, response?.mode, () =>
         this.poll(pin.workerId, peer),
       );
