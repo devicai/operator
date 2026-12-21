@@ -37,7 +37,7 @@ install -m 0644 docker.asc /etc/apt/keyrings/docker.asc
 echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable' >/etc/apt/sources.list.d/docker.list
 apt-get -o Acquire::Retries=3 update -qq
 docker_version='5:27.5.1-1~ubuntu.24.04~noble'
-apt-get -o DPkg::Lock::Timeout=150 install -qy --no-install-recommends --no-remove \
+apt-get -o DPkg::Lock::Timeout=900 install -qy --no-install-recommends --no-remove \
   docker-ce="$docker_version" docker-ce-cli="$docker_version" \
   containerd.io=1.7.29-1~ubuntu.24.04~noble rsync iptables jq lsb-release fuse3 libfuse2t64
 systemctl enable --now docker
@@ -53,7 +53,11 @@ dpkg-deb -Zgzip -z1 --build package guest.deb
 dpkg-deb -x sysbox.deb original
 dpkg-deb -x guest.deb rebuilt
 diff -qr --no-dereference original rebuilt
-dpkg -i guest.deb
+# Cloud images may still be applying unattended updates after Docker is
+# installed. Let apt wait for both dpkg locks. Never stop the updater.
+apt-get -o DPkg::Lock::Timeout=900 install -qy --no-install-recommends --no-remove --no-download ./guest.deb
+dpkg -s sysbox-ce | grep -Fx 'Status: install ok installed'
+[[ $(dpkg-query --show --showformat='${Version}' sysbox-ce) = "$(dpkg-deb --field guest.deb Version)" ]]
 systemctl daemon-reload
 systemctl restart docker
 systemctl restart sysbox
