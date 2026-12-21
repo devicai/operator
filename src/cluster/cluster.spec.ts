@@ -129,21 +129,6 @@ it('commits immutable verified data and rejects wrong volumes, paths and partial
   }
 });
 
-describe('optional restore latency tie breaker', () => {
-  const policy = { ...cp, preferLowLatency: true };
-  const a = { ...worker('a'), launchMs: 2000 };
-  const b = { ...worker('b'), launchMs: 200 };
-  it('uses latency only on equally loaded snapshot candidates', () => {
-    expect(rank(cp, [a, b], need, undefined, 'v1')).toBe(a);
-    expect(rank(policy, [a, b], need)).toBe(a);
-    expect(rank(policy, [a, b], need, undefined, 'v1')).toBe(b);
-    expect(rank(policy, [a, { ...b, used: need }], need, undefined, 'v1')).toBe(a);
-    expect(rank(policy, [{ ...a, cacheKeys: ['v1'] }, b], need, undefined, 'v1')?.id).toBe('a');
-    expect(rank(policy, [a, b], need, { workerId: 'a', volume: a.volume }, 'v1')).toBe(a);
-    expect(rank(policy, [a, { ...b, draining: true }], need, undefined, 'v1')).toBe(a);
-  });
-});
-
 describe('local first placement', () => {
   const local = { ...cp, preferredWorkers: ['a'] };
   it('prefers a local fit over a warm remote, but respects remote volume pins', () => {
@@ -170,5 +155,20 @@ describe('local first placement', () => {
     expect(() => validateCluster(config(local, base))).not.toThrow();
     for (const preferredWorkers of [[], ['other'], ['a', 'a']])
       expect(() => validateCluster(config({ ...cp, preferredWorkers }, base))).toThrow();
+  });
+});
+
+describe('optional restore latency tie breaker', () => {
+  const policy = { ...cp, preferLowLatency: true };
+  const a = { ...worker('a'), launchMs: 2000 };
+  const b = { ...worker('b'), launchMs: 200 };
+  it('uses latency only on equally loaded snapshot candidates', () => {
+    expect(rank(cp, [a, b], need, undefined, 'v1')).toBe(a);
+    expect(rank(policy, [a, b], need)).toBe(a);
+    expect(rank(policy, [a, b], need, undefined, 'v1')).toBe(b);
+    expect(rank(policy, [a, { ...b, used: need }], need, undefined, 'v1')).toBe(a);
+    expect(rank(policy, [{ ...a, cacheKeys: ['v1'] }, b], need, undefined, 'v1')?.id).toBe('a');
+    expect(rank(policy, [a, b], need, { workerId: 'a', volume: a.volume }, 'v1')).toBe(a);
+    expect(rank(policy, [a, { ...b, draining: true }], need, undefined, 'v1')).toBe(a);
   });
 });
