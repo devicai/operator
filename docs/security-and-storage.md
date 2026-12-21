@@ -59,6 +59,8 @@ Outbound rules accept IPv4 addresses, CIDRs or exact names. Names are resolved o
 
 ## Snapshot storage
 
+During a restore, GNU tar running as UID 0 with no effective Linux capabilities and `NoNewPrivs` enabled uses `--no-same-owner`. In this profile newly extracted files can belong to the extracting user even if the archive records another user or group. Check applications that depend on specific file ownership before migrating. This applies to workdir and full snapshots, including streamed restores. It leaves the stored archive intact. Other profiles and tar implementations keep their existing behavior. Extraction failures still abort the restore.
+
 Local storage remains the default. To place new archives in a private S3-compatible bucket, configure the following block and use a dedicated bucket or prefix per installation.
 
 ```yaml
