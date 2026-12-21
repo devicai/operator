@@ -128,5 +128,34 @@ class NetworkProbe(unittest.TestCase):
             self.assertFalse(passes(True))
 
 
+class SysboxInstaller(unittest.TestCase):
+    def test_local_package_staging_and_version_check(self):
+        source = (ROOT / "deploy/packer/install.sh").read_text()
+        start = source.index("apt-get ", source.index("diff -qr --no-dereference original rebuilt"))
+        fragment = source[start:source.index("systemctl daemon-reload", start)]
+        # Exercise only the local installation phase. Never invoke the host package manager.
+        commands = r"""
+set -euo pipefail
+apt-get() {
+    [[ " $* " == *" DPkg::Lock::Timeout=900 "* ]]
+    [[ " $* " == *" --no-remove "* ]]
+    [[ " $* " != *" --no-download "* ]]
+    [[ "${!#}" == "$PWD/guest.deb" ]]
+    touch staged
+}
+dpkg() { test -f staged && echo "Status: install ok installed"; }
+dpkg-query() { echo "$INSTALLED"; }
+dpkg-deb() { echo "0.7.2.linux"; }
+"""
+        for version, expected in [("0.7.2.linux", True), ("0.7.1.linux", False)]:
+            with self.subTest(version=version), TemporaryDirectory(prefix="image build ") as tmp:
+                result = subprocess.run(
+                    ["bash", "-c", commands + fragment], cwd=tmp,
+                    env={"PATH": os.environ["PATH"], "INSTALLED": version},
+                    capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

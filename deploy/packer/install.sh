@@ -55,7 +55,9 @@ dpkg-deb -x guest.deb rebuilt
 diff -qr --no-dereference original rebuilt
 # Cloud images may still be applying unattended updates after Docker is
 # installed. Let apt wait for both dpkg locks. Never stop the updater.
-apt-get -o DPkg::Lock::Timeout=900 install -qy --no-install-recommends --no-remove --no-download ./guest.deb
+# Noble's apt stages even a local archive through its acquisition code.
+# --no-download skips that step and can leave dpkg with a relative filename.
+apt-get -o DPkg::Lock::Timeout=900 install -qy --no-install-recommends --no-remove "$PWD/guest.deb"
 dpkg -s sysbox-ce | grep -Fx 'Status: install ok installed'
 [[ $(dpkg-query --show --showformat='${Version}' sysbox-ce) = "$(dpkg-deb --field guest.deb Version)" ]]
 systemctl daemon-reload
