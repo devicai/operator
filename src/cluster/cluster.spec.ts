@@ -143,3 +143,20 @@ describe('optional restore latency tie breaker', () => {
     expect(rank(policy, [a, { ...b, draining: true }], need, undefined, 'v1')).toBe(a);
   });
 });
+
+it('requires explicit HTTPS storage on direct download workers and S3 on their controller', () => {
+  const worker = (baseUrl: string) => config({
+    ...tls, role: 'worker', host: 'controller', id: 'a', volume: '/vol',
+    capacity, directS3: { baseUrl, maxMib: 256 },
+  });
+  expect(() => validateCluster(worker('https://objects.example/bucket/'))).not.toThrow();
+  for (const url of ['http://localhost/bucket/', 'https://user@storage/', 'https://storage/no-slash', 'https://storage/bucket/?url=x']) {
+    expect(() => validateCluster(worker(url))).toThrow();
+  }
+  const snapshots = { s3: { enabled: true, directWorkerDownload: true } };
+  expect(() => validateCluster(config(cp, { ...base, snapshots }))).not.toThrow();
+  expect(() => validateCluster(config(undefined, { snapshots }))).toThrow();
+  expect(() => validateCluster(config(cp, { ...base, snapshots: {
+    s3: { ...snapshots.s3, endpoint: 'http://localhost' },
+  } }))).toThrow();
+});

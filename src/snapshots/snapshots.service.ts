@@ -60,6 +60,7 @@ import {
   RuntimeProvider,
   RuntimeSandbox,
   RestoreStartup,
+  DirectTarget,
 } from '../runtime/runtime-provider.interface';
 import {
   buildExcludeMatcher,
@@ -130,6 +131,7 @@ const MAX_PERSISTED_DELETES = 20000;
  */
 const SAVING_SUFFIX = '.saving-';
 
+type RestoreSource = string | ((target: DirectTarget) => Promise<void>);
 type Codec = 'zstd' | 'gzip';
 
 /**
@@ -435,7 +437,7 @@ export class SnapshotsService implements OnModuleInit {
   }
 
   private async extractArtifact(
-    sandbox: RuntimeSandbox, snapshot: SnapshotDocument, containerName: string, onDiskPath: string,
+    sandbox: RuntimeSandbox, snapshot: SnapshotDocument, containerName: string, onDiskPath: RestoreSource,
   ) {
     const scope: SnapshotScope = (snapshot.scope as SnapshotScope) ?? 'workdir';
     const codec: Codec = (snapshot.compression as Codec) ?? 'gzip';
@@ -1223,6 +1225,13 @@ export class SnapshotsService implements OnModuleInit {
       parallelIngress: !allocation && !options.hotReserved &&
         this.config.snapshots?.parallelIngress === true && !!this.ingressService?.isEnabled(),
     };
+    const blob = snapshot.remoteArtifact;
+    const codec = snapshot.compression ?? 'gzip';
+    if (allocation && snapshot.saveState !== SnapshotSaveState.SAVING &&
+        this.config.snapshots?.s3?.directWorkerDownload && blob &&
+        !blob.pin && (codec === 'gzip' || (codec === 'zstd' && restoreScope === 'full'))) {
+      startup.directObject = { size: blob.size, sha256: blob.sha256, codec };
+    }
     const acquire = async () => {
       const start = performance.now();
       const lease = await this.acquireArtifact(snapshot);
@@ -1270,7 +1279,7 @@ export class SnapshotsService implements OnModuleInit {
           artifact ??= acquire();
           void artifact.catch(() => undefined);
         };
-        if (allocation?.cacheKey) {
+        if (allocation?.cacheKey || startup.directObject) {
           startup.onCacheMiss = () => {
             timing.missSignalMs = Math.round(performance.now() - restoreStarted);
             download();
@@ -1304,11 +1313,46 @@ export class SnapshotsService implements OnModuleInit {
       Object.assign(timing, startup.timings);
       timing.cache = hit || fromImage ? 'hit' : 'bypass';
       if (!fromImage && !hit) {
-        artifact ??= acquire();
-        const {path} = await artifact;
+        let source: RestoreSource;
+        if (startup.directObject && sandbox.directRestore && blob) {
+          source = async (target) => {
+            const start = performance.now();
+            for (let attempt = 0; attempt < 2; attempt++) {
+              // Bind each grant (including renewal) to the committed generation
+              // and to the session that won the linked reservation.
+              const current = await this.snapshotRepo.findOne({
+                snapshotId: snapshot.snapshotId, status: SnapshotStatus.READY,
+                saveState: { $ne: SnapshotSaveState.SAVING },
+                ...this.versionFilter(snapshot.persistVersion ?? 0),
+                'remoteArtifact.key': blob.key, 'remoteArtifact.sha256': blob.sha256,
+                'remoteArtifact.size': blob.size, 'remoteArtifact.pin': null,
+                ...(isLinked && { ownerSandboxId: sandboxId }),
+              } as any, scope);
+              if (!current) throw new ConflictException('Snapshot generation changed');
+              const result = await this.requireRemote().withSignedRead(blob, (url) =>
+                sandbox.directRestore!(url, target),
+              );
+              if (result.expired === true) continue;
+              if (result.bytes !== blob.size ||
+                  ![result.downloadMs, result.extractionMs].every((v) => Number.isSafeInteger(v) && v >= 0))
+                throw new ServiceUnavailableException('Invalid download result');
+              timing.transport = 'worker-s3';
+              timing.workerDownloadBytes = Number(timing.workerDownloadBytes ?? 0) + blob.size;
+              timing.workerDownloadMs = Number(timing.workerDownloadMs ?? 0) + result.downloadMs;
+              timing.acquireMs = Math.max(0, Math.round(performance.now() - start) - result.extractionMs);
+              sandbox.extractionMs = result.extractionMs;
+              return;
+            }
+            throw new ServiceUnavailableException('Snapshot download refused');
+          };
+        } else {
+          artifact ??= acquire();
+          source = (await artifact).path;
+        }
         const beforeReplay = performance.now();
-        await this.extractArtifact(sandbox, snapshot, sandboxId, path);
-        timing.replayMs = Math.round(performance.now()-beforeReplay);
+        await this.extractArtifact(sandbox, snapshot, sandboxId, source);
+        timing.replayMs = Math.max(0, Math.round(performance.now()-beforeReplay) -
+          (typeof source === 'string' ? 0 : Number(timing.acquireMs)));
         if (sandbox.extractionMs !== undefined) timing.extractMs = sandbox.extractionMs;
         if (sandbox.restoreMode === 'stage') {
           const result = await sandbox.finishRestore!();
@@ -1318,7 +1362,7 @@ export class SnapshotsService implements OnModuleInit {
           if (!result.built) {
             // The final container can have a different effective user.
             sandbox.rootArchive = false;
-            await this.extractArtifact(sandbox, snapshot, sandboxId, path);
+            await this.extractArtifact(sandbox, snapshot, sandboxId, source);
           }
         }
       } else if (fromImage) {
@@ -2889,14 +2933,17 @@ export class SnapshotsService implements OnModuleInit {
     sandbox: RuntimeSandbox,
     workdir: string,
     sandboxId: string,
-    onDiskPath: string,
+    onDiskPath: RestoreSource,
   ): Promise<void> {
     if (sandbox.extractArchive &&
         (sandbox.rootArchive || (await sandbox.exec('id -u')).stdout.trim() === '0')) {
-      return sandbox.extractArchive(this.extractCommand('-', workdir, '-xzf'), onDiskPath);
+      const command = this.extractCommand('-', workdir, '-xzf');
+      if (typeof onDiskPath !== 'string') return onDiskPath({command});
+      return sandbox.extractArchive(command, onDiskPath);
     }
     const guestTarPath = `${workdir}/.devic-runtime-restore-${sandboxId}.tar.gz`;
-    await sandbox.copyFromHost(onDiskPath, guestTarPath);
+    if (typeof onDiskPath === 'string') await sandbox.copyFromHost(onDiskPath, guestTarPath);
+    else await onDiskPath({guestPath: guestTarPath});
 
     const extractResult = await sandbox.exec(
       `${this.extractCommand(guestTarPath, workdir, '-xzf')} && rm -f ${sh(guestTarPath)}`,
@@ -2920,7 +2967,7 @@ export class SnapshotsService implements OnModuleInit {
     sandbox: RuntimeSandbox,
     workdir: string,
     sandboxId: string,
-    onDiskPath: string,
+    onDiskPath: RestoreSource,
     codec: Codec,
     deletes: string[],
   ): Promise<void> {
@@ -2934,8 +2981,10 @@ export class SnapshotsService implements OnModuleInit {
     // ownership and read-only files, so retain the seekable path for them.
     if (sandbox.extractArchive &&
         (sandbox.rootArchive || (await sandbox.exec('id -u')).stdout.trim() === '0')) {
-      await sandbox.extractArchive(
-        this.extractCommand('-', '/', codec === 'gzip' ? '-xzpf' : '-xpf'),
+      const command = this.extractCommand('-', '/', codec === 'gzip' ? '-xzpf' : '-xpf');
+      if (typeof onDiskPath !== 'string') await onDiskPath({command});
+      else await sandbox.extractArchive(
+        command,
         onDiskPath,
         codec === 'zstd' ? (zlib as any).createZstdDecompress() : undefined,
       );
@@ -2974,12 +3023,19 @@ export class SnapshotsService implements OnModuleInit {
     if (codec === 'gzip') {
       // Push the compressed artifact straight in; gzip extract is universal.
       const guestGz = `${workdir}/.devic-runtime-restore-${sandboxId}.tar.gz`;
-      await sandbox.copyFromHost(onDiskPath, guestGz);
+      if (typeof onDiskPath === 'string') await sandbox.copyFromHost(onDiskPath, guestGz);
+      else await onDiskPath({guestPath: guestGz});
       await runExtract(guestGz, '-xzpf');
       return;
     }
 
     // zstd: decompress host-side to a plain tar, then push + extract plain.
+    if (typeof onDiskPath !== 'string') {
+      const guestTarPath = `${workdir}/.devic-runtime-restore-${sandboxId}.tar`;
+      await onDiskPath({command: `umask 077; set -C; cat > ${sh(guestTarPath)}`});
+      await runExtract(guestTarPath, '-xpf');
+      return;
+    }
     const rawHost = `${onDiskPath}.${sandboxId}.restoretar`;
     try {
       await this.decompressFile(onDiskPath, rawHost, codec);

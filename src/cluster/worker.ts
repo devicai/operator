@@ -23,6 +23,7 @@ import { WorkerConfig, tlsOptions } from './config';
 import { WorkerStatus, add, empty, fits, placement } from './placement';
 import { collect, receiveWindow, reply, setReceiveWindow } from './wire';
 import { Volume, measureBlob, withCaptureFile } from './volume';
+import { DirectDownloads, directObject } from './direct-download';
 import { RestoreCache } from './restore-cache';
 import type { RestoreStartup } from '../runtime/runtime-provider.interface';
 
@@ -39,6 +40,7 @@ const createSchema = z
     exposedHttpPort: z.number().int().min(1).max(65535).optional(),
     browserEnabled: z.boolean().optional(),
     restore: z.enum(['build', 'lookup']).optional(),
+    directObject: directObject.optional(),
     // A list (including an empty one) marks a cache-only allocation.
     prewarm: z
       .array(z.string().regex(/^[a-f0-9]{64}$/))
@@ -62,6 +64,7 @@ class Worker {
   readonly runtime: DockerRuntimeProvider;
   readonly docker: Docker;
   readonly cache?: RestoreCache;
+  private readonly downloads?: DirectDownloads;
   private readonly staging = new Map<
     string,
     {
@@ -90,6 +93,8 @@ class Worker {
     readonly c: WorkerConfig,
   ) {
     this.volume = new Volume(c.volume, c.id);
+    if (c.directS3 && process.platform === 'linux')
+      this.downloads = new DirectDownloads(c.volume, c.directS3);
     // Networking only. The worker never starts an HTTP listener or an ingress proxy.
     this.runtime = new DockerRuntimeProvider({
       ...config,
@@ -121,6 +126,7 @@ class Worker {
         log.warn('Unable to check local restore images'),
       );
     }
+    this.downloads?.prune();
     const used = empty();
     const fs = await statfs(this.c.volume);
     for (const box of await this.inventory()) {
@@ -136,6 +142,7 @@ class Worker {
     return {
       captureVersion: 2,
       restoreVersion: 1,
+      ...(this.downloads && { directS3Version: 1 }),
       dockerRuntime: this.config.runtime.docker?.runtime ?? 'sysbox-runc',
       id: this.c.id,
       volume: this.volume.pin.volume,
@@ -143,7 +150,7 @@ class Worker {
       pool: this.c.pool,
       capacity: this.c.capacity,
       used,
-      freeDiskMib: quantity(fs.bavail * fs.bsize),
+      freeDiskMib: Math.max(0, quantity(fs.bavail * fs.bsize - (this.downloads?.reservedBytes ?? 0))),
       draining: this.c.draining || this.retired,
       incarnation: this.incarnation,
       ...(this.cache && {
@@ -245,6 +252,14 @@ class Worker {
     return undefined;
   }
 
+  private async bindDownload(cfg: CreateRequest, stream: ServerHttp2Stream) {
+    if (!cfg.directObject) return;
+    const container = await this.inspect(cfg.name);
+    if (!cfg.restore || !container || !this.downloads || !stream.session)
+      throw Error('Direct restore unavailable');
+    this.downloads.bind(cfg.name, container.Id, stream.session, cfg.directObject);
+  }
+
   private async finish(name: string, stream: ServerHttp2Stream) {
     const pending = this.staging.get(name);
     if (
@@ -283,7 +298,10 @@ class Worker {
     }
     const before = performance.now();
     const built = !!id && (await this.cachedCreate(cfg, id));
-    if (!built) await this.launch(cfg);
+    if (!built) {
+      await this.launch(cfg);
+      await this.bindDownload(cfg, stream);
+    }
     reply(stream, {
       built,
       commitMs,
@@ -317,6 +335,7 @@ class Worker {
     if (stream.destroyed) throw Error('Closed');
     try {
       const mode = await this.prepare(cfg);
+      if (mode !== 'hit') await this.bindDownload(cfg, stream);
       if (cfg.startup) delete cfg.startup.onCacheMiss;
       if (mode === 'stage' && cfg.prewarm) {
         const session = stream.session;
@@ -337,6 +356,7 @@ class Worker {
         ? { mode, timings: cfg.startup.timings, rootArchive: cfg.rootArchive }
         : mode ? { mode } : null);
     } catch (e) {
+      this.downloads?.cancel(cfg.name);
       this.staging.get(cfg.name)?.detach?.();
       this.staging.delete(cfg.name);
       await this.runtime.remove(cfg.name);
@@ -425,6 +445,7 @@ class Worker {
     }
     if (op === 'remove') {
       return this.serialize(async () => {
+        this.downloads?.cancel(name);
         this.staging.get(name)?.detach?.();
         this.staging.delete(name);
         if (await this.inspect(name)) {
@@ -484,6 +505,12 @@ class Worker {
     if (handle.status !== 'running') throw Error('Not running');
     const box = await handle.connect();
     switch (op) {
+      case 'direct-restore': {
+        if (!this.downloads) throw Error('Direct restore unavailable');
+        const result = await this.downloads.restore(args, info.Id, stream, box, async () =>
+          Date.now() - this.lastContact < 15000 && (await this.inspect(name))?.Id === info.Id);
+        return reply(stream, result);
+      }
       case 'detach':
         await box.detach();
         await this.runtime.detachLocal(name);

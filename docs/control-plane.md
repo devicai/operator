@@ -127,6 +127,44 @@ Upgraded workers report a confirmed miss over the existing authenticated HTTP/2 
 
 With `preferLowLatency` (default false), equally loaded eligible workers with equal cache affinity are ranked by recent launch time on cache-keyed snapshot requests. Pins, memory, CPU, disk, draining and reservations remain authoritative. Peers without enough measurements are sampled first on ties. The controller measures the create RPC for successful restores, excluding temporary builds. The authenticated worker inventory includes `launchMs` after three samples, using a moving average with weight 0.25 for each new sample. Estimates expire after five minutes without a new sample or on reconnection.
 
+### Direct S3 downloads on a cache miss
+
+Enable this separately from `restorePolicy`. The latter decides whether to build a derived image. Direct download changes where a committed archive is read during an on-demand restore.
+
+On the controller, merge these settings into the existing S3 configuration:
+
+```yaml
+snapshots:
+  s3:
+    enabled: true
+    bucket: example-private
+    endpoint: https://objects.example.org
+    region: example
+    prefix: snapshots
+    forcePathStyle: true
+    directWorkerDownload: true
+```
+
+On each participating Linux worker, add this block to `cluster` (for managed workers, in the enrollment template):
+
+```yaml
+cluster:
+  directS3:
+    baseUrl: https://objects.example.org/example-private/snapshots/
+    maxMib: 2048
+    maxExpandedMib: 16384
+```
+
+Use the **actual HTTPS bucket URL** and optional key prefix with a trailing slash. A virtual-hosted bucket uses `https://example-private.objects.example.org/snapshots/`. Match the signed origin, port and path for every existing object in the pool. Workers reject redirects and mismatched destinations. Restrict host egress to trusted storage endpoints. The management process needs network access to S3 even when sandbox networking is disabled.
+
+The controller keeps S3 credentials. A cache hit needs no signature or object request. After a confirmed miss, the controller rechecks the committed version and linked owner, signs a GET valid for 120 seconds and sends it in the mTLS RPC body. Treat the URL as a bearer secret until expiry. Never log request bodies, full URLs or HTTPS debug traces. A 401 or 403 permits one new signature after revalidation. A failed transfer or checksum fails the restore without retrying through the controller.
+
+The worker associates the digest, size and codec with the allocation, container and control session. It stages the compressed object on its private volume, rejects size and SHA-256 mismatches before extraction and decompresses Zstandard locally. The staging limit is shared across concurrent downloads, with a further 64 MiB free-space margin. Size it for peak concurrent demand. The worker limits Zstandard output with `maxExpandedMib` (default 16384). The download timeout is four minutes with a 30-second socket inactivity limit. Keep the existing sandbox disk limits for extraction. Separate concurrent cold allocations may each download the same generation.
+
+Roll out worker configuration first. Until both roles opt in the existing transfer path remains active. Workers without this capability, local pins, forced reads during a save, prewarming, exports and saves keep their existing paths. Disable `directWorkerDownload` on the controller to roll back. An invalid configured destination fails closed on a direct read.
+
+For a direct transfer, `metadata.restoreTiming.transport` is `worker-s3`. `workerDownloadBytes` counts verified compressed bytes and `workerDownloadMs` includes local staging and verification. `acquireMs` includes signing and coordination. `replayMs` excludes this acquisition time. The first restore can include an image commit. Check `cache` for `built`, `hit` or `bypass` on each new sandbox.
+
 ### Restore measurements
 
 For a new sandbox, inspect `metadata.restoreTiming` on the restore response. All durations use milliseconds. Overlapping intervals should not be added.

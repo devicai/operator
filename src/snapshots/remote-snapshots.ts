@@ -3,6 +3,7 @@ import {
   GetObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Upload } from '@aws-sdk/lib-storage';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -132,8 +133,28 @@ export class RemoteSnapshots {
     if (digest() !== artifact.sha256) throw Error('Stored snapshot checksum mismatch');
   }
 
+  private readonly directReaders = new Map<string, number>();
+
+  async withSignedRead<T>(artifact: RemoteArtifact, read: (url: string) => Promise<T>) {
+    if (artifact.pin || !this.config.directWorkerDownload)
+      throw Error('Direct snapshot download disabled');
+    const key = artifact.key;
+    this.directReaders.set(key, (this.directReaders.get(key) ?? 0) + 1);
+    try {
+      const url = await getSignedUrl(this.client, new GetObjectCommand({
+        Bucket: this.config.bucket, Key: key,
+      }), { expiresIn: 120 });
+      if (new URL(url).protocol !== 'https:') throw Error('HTTPS required');
+      return await read(url);
+    } finally {
+      const count = this.directReaders.get(key)! - 1;
+      if (count) this.directReaders.set(key, count);
+      else this.directReaders.delete(key);
+    }
+  }
+
   inUse(key: string) {
-    return this.readers.has(key);
+    return this.directReaders.has(key) || this.readers.has(key);
   }
 
   async delete(artifact: RemoteArtifact) {

@@ -38,6 +38,16 @@ const cluster = z.discriminatedUnion('role', [
       host: z.string().min(1),
       volume: file,
       draining: z.boolean().default(false),
+      directS3: z.object({
+        // Exact bucket URL, optionally narrowed to an object prefix.
+        baseUrl: z.string().url().refine((value) => {
+          const u = new URL(value);
+          return u.protocol === 'https:' && !u.username && !u.password &&
+            !u.search && !u.hash && u.pathname.endsWith('/');
+        }),
+        maxMib: positive.max(1048576),
+        maxExpandedMib: positive.max(1048576).default(16384),
+      }).strict().optional(),
       restoreCache: z
         .object({
           maxMib: positive,
@@ -58,6 +68,12 @@ export type ControllerConfig = Extract<
 
 export function validateCluster(config: ModuleConfig) {
   const s = config.snapshots;
+  if (s?.s3?.directWorkerDownload !== undefined) {
+    if (z.boolean().parse(s.s3.directWorkerDownload) &&
+        (config.cluster?.role !== 'control-plane' || s.s3.enabled !== true ||
+          (s.s3.endpoint && new URL(s.s3.endpoint).protocol !== 'https:')))
+      throw Error('Direct downloads require a control plane with HTTPS S3');
+  }
   if (s?.parallelIngress !== undefined) z.boolean().parse(s.parallelIngress);
   if (
     s &&
