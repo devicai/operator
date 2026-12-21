@@ -23,6 +23,8 @@ const cluster = z.discriminatedUnion('role', [
       role: z.literal('control-plane'),
       listen: z.string().min(1).default('127.0.0.1'),
       workers: z.array(id),
+      restorePolicy: z.enum(['always', 'adaptive', 'direct']).optional(),
+      preferLowLatency: z.boolean().optional(),
       openstack: openstack.optional(),
       platform: z.enum(['linux/x64', 'linux/arm64']).default('linux/x64'),
       diskMibPerSandbox: positive.default(512),
@@ -56,6 +58,7 @@ export type ControllerConfig = Extract<
 
 export function validateCluster(config: ModuleConfig) {
   const s = config.snapshots;
+  if (s?.parallelIngress !== undefined) z.boolean().parse(s.parallelIngress);
   if (
     s &&
     (s.prewarm !== undefined ||

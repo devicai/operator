@@ -128,6 +128,9 @@ runtime:
 # baseline manifest (a short-lived throwaway container of the base image), cached
 # for subsequent snapshots of that image.
 snapshots:
+  # Standalone Docker only. Overlap private bridge attachment and startup.
+  # Route publication still follows restore and the optional start command.
+  parallelIngress: false
   defaultScope: full
   compression: auto
   cleanup: conservative

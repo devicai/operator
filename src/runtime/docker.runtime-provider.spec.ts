@@ -266,6 +266,70 @@ describe('DockerRuntimeProvider', () => {
         return container;
       }
 
+      function emulateRestore(user = '', mounts: unknown[] = []) {
+        const container = emulateDocker();
+        container.inspect.mockImplementation(async () => {
+          const opts = createContainer.mock.calls[0][0];
+          return {
+            Config: { ...opts, User: user },
+            HostConfig: { Privileged: false, ...opts.HostConfig },
+            State: { Running: true },
+            Mounts: mounts,
+          };
+        });
+        return container;
+      }
+
+      it.each([
+        ['', [], true],
+        ['0:0', [], true],
+        ['1000:1000', [], false],
+        ['node', [], false],
+        ['0', [{}], false],
+      ] as const)('checks the effective restore user %s and mounts %j', async (user, mounts, fast) => {
+        const container = emulateRestore(user, [...mounts]);
+        const provider = await buildProvider(config());
+        const restore = { timings: {} };
+        const box = await provider.create({ ...request, restore });
+        expect(!!box.rootArchive).toBe(fast);
+        expect(container.exec).toHaveBeenCalledTimes(fast ? 0 : 1);
+        expect(restore.timings).toMatchObject({
+          setupMs: expect.any(Number), startMs: expect.any(Number),
+        });
+      });
+
+      it('overlaps only the private bridge attachment, after profile checks', async () => {
+        const container = emulateRestore();
+        const provider = await buildProvider(config());
+        Object.assign(provider, { ingressEnabled: true, selfContainerId: 'proxy' });
+        let release!: () => void;
+        const starting = new Promise<void>(resolve => { release = resolve; });
+        container.start.mockReturnValue(starting);
+        const connect = jest.fn(async () => {
+          expect(container.inspect).toHaveBeenCalled();
+          expect(container.start).toHaveBeenCalled();
+          release();
+        });
+        getNetwork.mockReturnValue({ inspect: jest.fn(), connect });
+        const restore = { timings: {}, parallelIngress: true };
+        await provider.create({ ...request, restore });
+        expect(connect).toHaveBeenCalledWith({ Container: 'proxy' });
+        expect(restore).toMatchObject({ ingressAttached: true });
+      });
+
+      it('never connects a private proxy before a rejected profile or with deny-all', async () => {
+        const provider = await buildProvider(config());
+        Object.assign(provider, { ingressEnabled: true, selfContainerId: 'proxy' });
+        const connect = jest.fn();
+        getNetwork.mockReturnValue({ inspect: jest.fn(), connect, disconnect: jest.fn(), remove: jest.fn() });
+        const restore = { timings: {}, parallelIngress: true };
+        emulateDocker(['SYSBOX_X=1']);
+        await expect(provider.create({ ...request, restore })).rejects.toThrow('application profile');
+        emulateRestore();
+        await provider.create({ ...request, restore, networkPolicy: 'deny-all' });
+        expect(connect).not.toHaveBeenCalled();
+      });
+
       it('sets the runtime policy before launching a sandbox', async () => {
         const container = emulateDocker();
         await (await buildProvider(config())).create(request);

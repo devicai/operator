@@ -31,7 +31,10 @@ import {
 import { RemoteArtifact } from '../snapshots/remote-snapshots';
 import { hashFile, verifyBlob } from './volume';
 
+import { LaunchLatency, RestoreDemand } from './restore-policy';
+
 interface Peer {
+  latency: LaunchLatency;
   link: Link;
   last: number;
   status?: WorkerStatus;
@@ -94,6 +97,7 @@ export class ControllerRuntime implements RuntimeProvider {
     );
   }
 
+  private readonly demand = new RestoreDemand();
   private readonly peers = new Map<string, Peer>();
   private readonly reservations = new Map<
     string,
@@ -161,6 +165,7 @@ export class ControllerRuntime implements RuntimeProvider {
       link: new Link(session),
       last: Date.now(),
       busy: false,
+      latency: new LaunchLatency(),
     };
     this.peers.set(id, peer);
     session.on('error', () => session.destroy());
@@ -254,6 +259,7 @@ export class ControllerRuntime implements RuntimeProvider {
           add(used, r.need);
       result.push({
         ...p.status,
+        launchMs: this.c.preferLowLatency ? p.latency.estimate() : undefined,
         used,
         draining:
           !!managed?.draining ||
@@ -266,7 +272,8 @@ export class ControllerRuntime implements RuntimeProvider {
   }
   workers() {
     return this.links().map(
-      ({ id, capacity, used, freeDiskMib, draining, captureVersion }) => ({
+      ({ id, capacity, used, freeDiskMib, draining, captureVersion, launchMs }) => ({
+        ...(launchMs !== undefined && { launchMs }),
         captureVersion: captureVersion ?? 1,
         id,
         capacity,
@@ -333,7 +340,8 @@ export class ControllerRuntime implements RuntimeProvider {
     };
     const w = this.pick(need, pin, key);
     this.onPlacement?.(w.workerId, need);
-    const cacheKey = !pin && this.peer(w).status?.cacheKeys ? key : undefined;
+    const status = this.peer(w).status;
+    const cacheKey = !pin && status?.cacheKeys ? key : undefined;
     const name = workerName(w, id);
     this.reservations.set(name, {
       need,
@@ -356,10 +364,25 @@ export class ControllerRuntime implements RuntimeProvider {
     try {
       const peer = this.peer(pin);
       r.deadline = Date.now() + 300000;
-      const response = await peer.link.rpc<{ mode?: 'hit' | 'stage' } | null>(
+      const restore = cfg.restore;
+      const modern = peer.status?.restoreVersion === 1;
+      const lookup = !!(restore && r.cacheKey && !r.protect &&
+        this.demand.lookupOnly(this.c.restorePolicy, r.cacheKey));
+      // Older workers lack lookup-only. On a cold inventory bypass staging
+      // without changing their strict request schema.
+      const key = !modern && lookup && (this.c.restorePolicy === 'direct' || !peer.status?.cacheKeys?.includes(r.cacheKey!))
+        ? undefined : r.cacheKey;
+      if (!key && r.cacheKey) restore?.onCacheMiss?.();
+      const started = performance.now();
+      const response = await peer.link.rpc<{
+        mode?: 'hit' | 'stage';
+        timings?: Record<string, number>;
+        rootArchive?: boolean;
+      } | null>(
         'create',
         {
-          ...(r.cacheKey && { cacheKey: r.cacheKey }),
+          ...(key && { cacheKey: key }),
+          ...(restore && modern && { restore: lookup ? 'lookup' : 'build' }),
           ...(r.protect && { prewarm: r.protect }),
           name: cfg.name,
           image: cfg.image,
@@ -372,13 +395,31 @@ export class ControllerRuntime implements RuntimeProvider {
           exposedHttpPort: cfg.exposedHttpPort ?? this.previewPort,
           browserEnabled: cfg.browserEnabled,
         },
+        modern && key ? restore?.onCacheMiss : undefined,
       );
+      const elapsed = performance.now() - started;
       if (this.peer(pin) !== peer) throw new Unavailable();
       await this.poll(pin.workerId, peer);
-      if (response?.mode && !r.cacheKey) throw new Unavailable();
-      return new RemoteBox(peer.link, cfg.name, response?.mode, () =>
+      if (response?.mode && !key) throw new Unavailable();
+      if (restore) {
+        if (modern) {
+          for (const phase of ['admissionMs','networkMs','containerMs','startMs','setupMs']) {
+            const value = response?.timings?.[phase];
+            if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+              restore.timings[phase] = value;
+          }
+        }
+        restore.timings.workerMs = Math.round(elapsed);
+        restore.onReady = () => {
+          if (r.cacheKey && this.c.restorePolicy === 'adaptive') this.demand.record(r.cacheKey);
+          if (this.c.preferLowLatency && response?.mode !== 'stage') peer.latency.record(elapsed);
+        };
+      }
+      const box = new RemoteBox(peer.link, cfg.name, response?.mode, () =>
         this.poll(pin.workerId, peer),
       );
+      box.rootArchive = modern && response?.rootArchive === true;
+      return box;
     } finally {
       this.cancel(cfg.name);
     }

@@ -173,6 +173,30 @@ async function main() {
     await client.send(new CreateBucketCommand(bucket));
     return;
   }
+  if (QA_PHASE === 'adaptive') {
+    await ready([a, b]);
+    const seed = await api('sandboxes', { image: QA_IMAGE, ttlSeconds: 240 });
+    await cmd(seed, 'echo original > /workspace/marker');
+    const snap = await capture(seed, 's3', 'workdir');
+    await remove(seed);
+    for (const cache of ['bypass', 'built', 'hit']) {
+      const session = await restore(snap.snapshotId);
+      assert.equal(session.metadata.workerId, a);
+      const timing = session.metadata.restoreTiming;
+      assert.equal(timing.cache, cache);
+      assert.equal(typeof timing.startMs, 'number');
+      assert(timing.readyMs >= timing.totalMs);
+      assert.equal(timing.acquireMs === undefined, cache === 'hit');
+      assert.equal(timing.missSignalMs === undefined, cache === 'hit');
+      if (cache !== 'hit') assert(timing.missSignalMs <= timing.reserveMs + timing.createMs + 1);
+      assert.equal(await cmd(session, 'cat /workspace/marker'), 'original');
+      await cmd(session, 'echo changed > /workspace/marker');
+      await remove(session);
+    }
+    await api('snapshots/' + snap.snapshotId, undefined, 'DELETE');
+    console.log('PASS adaptive direct, isolated build, then hit without downloading');
+    return;
+  }
   if (QA_PHASE === 'partition') {
     await ready([a, b]);
     const box = await api('sandboxes', { image: QA_IMAGE, ttlSeconds: 240 });

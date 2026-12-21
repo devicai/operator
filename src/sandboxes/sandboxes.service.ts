@@ -488,6 +488,7 @@ export class SandboxesService {
     dto: RunCommandDto,
     scope: ExtensionScope,
   ): Promise<{ code: number; stdout: string; stderr: string; cwd: string }> {
+    const commandStart = performance.now();
     const doc = await this.findById(id, scope);
     if (doc.status !== SandboxStatus.RUNNING) {
       throw new BadRequestException(`Sandbox is not running (status: ${doc.status})`);
@@ -581,7 +582,12 @@ export class SandboxesService {
     await this.sandboxRepo.updateById(
       (doc as any)._id.toString(),
       {
-        $set: { currentCwd: newCwd, recentCommands },
+        $set: {
+          currentCwd: newCwd, recentCommands,
+          ...(doc.commandCount === 0 && doc.metadata?.restoredFrom
+            ? { 'metadata.firstCommandMs': Math.round(performance.now() - commandStart) }
+            : {}),
+        },
         $inc: { commandCount: 1 },
       },
       scope,

@@ -100,11 +100,48 @@ cluster:
 
 The scheduler first checks the pool, platform, worker, disk, drain state and reservations. An eligible worker reporting this generation wins over a cold worker. Projected utilization and worker ID break ties. Local pins, browser snapshots and linked ownership retain their usual rules. The controller never sends S3 credentials to a worker.
 
-The first restore on each worker extracts a verified archive into a temporary allocation without network access or caller environment variables, commits that filesystem and recreates the requested sandbox with its own environment and network policy. A hit skips the S3 read and extraction. Every restore still runs the configured startup command. A snapshot of a warm sandbox uses the original baseline. The key includes the snapshot, generation, archive SHA-256, workdir, scope, codec, base reference and deletion list. The worker also validates the immutable base ID and its volume identity. Browser sandboxes and bases declaring Docker volumes bypass the cache.
+By default, the first eligible restore on each worker extracts a verified archive into a temporary allocation without network access or caller environment variables, commits that filesystem and recreates the requested sandbox with its own environment and network policy. A hit skips the S3 read and extraction. Every restore still runs the configured startup command. A snapshot of a warm sandbox uses the original baseline. The key includes the snapshot, generation, archive SHA-256, workdir, scope, codec, base reference and deletion list. The worker also validates the immutable base ID and its volume identity. Browser sandboxes and bases declaring Docker volumes bypass the cache.
 
 Treat each Docker daemon as trusted storage for the cached files. The cache keeps one image instead of retaining a second compressed archive. On admission it tries to evict the least recently used images first. Docker can prevent removal of in-use images. Leave additional free space for staging, active layers and concurrent restores. Lowering a limit or disabling caching does not securely erase old data. On retirement remove only the images labeled `operator.restore.owner=<worker>.<volume>` after their sandboxes have been removed.
 
-Inspect `sandbox.metadata.restoreTiming` on new distributed restores. The cache state is `built`, `hit`, `fallback` or `bypass`. Timing fields in milliseconds include create, archive acquisition, replay (including transfer), extraction within replay, image commit and final launch, where applicable. Total runs through registration and excludes service startup and preview publication. Some operations overlap. A worker restart rebuilds the index from local Docker labels. Stale hints, missing layers and failures to commit fall back to the verified archive.
+### On-demand restore policies
+
+Configure the control plane once for all eligible portable snapshots. Each request still gets a fresh container unless it attaches to an existing linked owner. The options below do not reserve idle containers or enable replication.
+
+```yaml
+cluster:
+  # Add these fields to the existing control-plane block.
+  restorePolicy: adaptive
+  preferLowLatency: true
+```
+
+| Policy | On a worker cache miss |
+| --- | --- |
+| `always` (default) | Build the image on the first eligible request using the isolated temporary allocation. |
+| `adaptive` | Restore the verified archive directly on first use. A second request within an hour of a successful restore can build the image. Subsequent requests can hit that image. |
+| `direct` | Restore the verified archive without building a new image during the request. Existing images on upgraded workers remain usable. |
+
+Demand is tracked in the controller across workers for up to 4,096 generation keys. The key includes the snapshot ID, persisted version, base image and archive fingerprint. A new version starts with independent history. A controller restart clears demand history and leaves worker images intact. Concurrent first requests may both restore directly. Workers without a cache continue to use verified archives. Keep proactive replication disabled if all cache activity should be demand-driven.
+
+Upgraded workers report a confirmed miss over the existing authenticated HTTP/2 link. The controller can then start acquiring the verified object during container creation. Extraction waits for verification. A cache hit needs no S3 download. Older workers use the previous protocol. In direct mode the controller bypasses their cache. With adaptive mode and an old worker, a first request can use an advertised hit but a stale advertisement can still lead to an image build.
+
+With `preferLowLatency` (default false), equally loaded eligible workers with equal cache affinity are ranked by recent launch time on cache-keyed snapshot requests. Pins, memory, CPU, disk, draining and reservations remain authoritative. Peers without enough measurements are sampled first on ties. The controller measures the create RPC for successful restores, excluding temporary builds. The authenticated worker inventory includes `launchMs` after three samples, using a moving average with weight 0.25 for each new sample. Estimates expire after five minutes without a new sample or on reconnection.
+
+### Restore measurements
+
+For a new sandbox, inspect `metadata.restoreTiming` on the restore response. All durations use milliseconds. Overlapping intervals should not be added.
+
+| Field | Interval |
+| --- | --- |
+| `preflightMs`, `reserveMs` | Initial checks, then placement, ownership and cache admission before create |
+| `createMs`, `workerMs` | Runtime create and, when distributed, its worker RPC |
+| `admissionMs`, `networkMs`, `containerMs`, `startMs`, `setupMs` | Docker preparation, private network, container creation, start and workdir setup when supported |
+| `missSignalMs`, `acquireMs`, `replayMs`, `extractMs` | Time to a cache miss since placement began, archive acquisition, replay including transfer and worker-side extraction when available |
+| `commitMs`, `launchMs` | Image sealing and final launch for staged builds |
+| `registerMs`, `totalMs` | Registry operation and the original interval from placement through registration |
+| `startCommandMs`, `publishMs`, `readyMs` | Launching the start command, attempting publication, and elapsed service time from initial checks through that attempt |
+
+The `cache` value is `hit`, `built`, `fallback` or `bypass`. A successful first REST command also records `metadata.firstCommandMs` on the sandbox. Measure HTTP application readiness separately. An asynchronous start command can still be initializing after publication.
 
 The worker checks the workdir setup command and verifies that the cached container is still running before reporting a successful launch. On failure it withdraws the image from placement, attempts a non-forced removal and falls back to the verified archive. An image still in use counts against the worker's cache limits. These startup checks do not replace application readiness checks.
 
