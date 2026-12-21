@@ -98,7 +98,7 @@ cluster:
     maxEntries: 16
 ```
 
-The scheduler first checks the pool, platform, worker, disk, drain state and reservations. An eligible worker reporting this generation wins over a cold worker. Projected utilization and worker ID break ties. Local pins, browser snapshots and linked ownership retain their usual rules. The controller never sends S3 credentials to a worker.
+The scheduler first checks the pool, platform, worker, disk, drain state and reservations. If configured, [preferredWorkers](local-first.md) gives eligible static hosts first choice. Within a tier, an eligible worker reporting this generation wins over a cold worker. Projected utilization and worker ID break ties. Local pins, browser snapshots and linked ownership retain their usual rules. The controller never sends S3 credentials to a worker.
 
 By default, the first eligible restore on each worker extracts a verified archive into a temporary allocation without network access or caller environment variables, commits that filesystem and recreates the requested sandbox with its own environment and network policy. A hit skips the S3 read and extraction. Every restore still runs the configured startup command. A snapshot of a warm sandbox uses the original baseline. The key includes the snapshot, generation, archive SHA-256, workdir, scope, codec, base reference and deletion list. The worker also validates the immutable base ID and its volume identity. Browser sandboxes and bases declaring Docker volumes bypass the cache.
 
