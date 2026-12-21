@@ -26,6 +26,7 @@ export class RemoteBox implements RuntimeSandbox {
   ) {}
   rootArchive?: boolean;
   directRestore?: RuntimeSandbox['directRestore'];
+  applyDirect?: RuntimeSandbox['applyDirect'];
   extractionMs?: number;
   async finishRestore() {
     const result = await this.link.rpc<{

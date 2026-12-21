@@ -1225,12 +1225,32 @@ export class SnapshotsService implements OnModuleInit {
       parallelIngress: !allocation && !options.hotReserved &&
         this.config.snapshots?.parallelIngress === true && !!this.ingressService?.isEnabled(),
     };
+    let directStarted = 0;
     const blob = snapshot.remoteArtifact;
     const codec = snapshot.compression ?? 'gzip';
     if (allocation && snapshot.saveState !== SnapshotSaveState.SAVING &&
         this.config.snapshots?.s3?.directWorkerDownload && blob &&
         !blob.pin && (codec === 'gzip' || (codec === 'zstd' && restoreScope === 'full'))) {
       startup.directObject = { size: blob.size, sha256: blob.sha256, codec };
+      startup.readDirect = async (send) => {
+        directStarted = performance.now();
+        for (let attempt = 0; attempt < 2; attempt++) {
+          // Recheck the committed generation and linked owner before every
+          // signature, including renewal during an in-flight create.
+          const current = await this.snapshotRepo.findOne({
+            snapshotId: snapshot.snapshotId, status: SnapshotStatus.READY,
+            saveState: { $ne: SnapshotSaveState.SAVING },
+            ...this.versionFilter(snapshot.persistVersion ?? 0),
+            'remoteArtifact.key': blob.key, 'remoteArtifact.sha256': blob.sha256,
+            'remoteArtifact.size': blob.size, 'remoteArtifact.pin': null,
+            ...(isLinked && { ownerSandboxId: sandboxId }),
+          } as any, scope);
+          if (!current) throw new ConflictException('Snapshot generation changed');
+          const result = await this.requireRemote().withSignedRead(blob, send);
+          if (result.expired !== true) return result;
+        }
+        throw new ServiceUnavailableException('Snapshot download refused');
+      };
     }
     const acquire = async () => {
       const start = performance.now();
@@ -1314,36 +1334,34 @@ export class SnapshotsService implements OnModuleInit {
       timing.cache = hit || fromImage ? 'hit' : 'bypass';
       if (!fromImage && !hit) {
         let source: RestoreSource;
-        if (startup.directObject && sandbox.directRestore && blob) {
+        let acquisitionDuringReplay = 0;
+        if (startup.readDirect && sandbox.directRestore && blob) {
+          const read = startup.readDirect;
+          let staged = sandbox.applyDirect;
           source = async (target) => {
             const start = performance.now();
-            for (let attempt = 0; attempt < 2; attempt++) {
-              // Bind each grant (including renewal) to the committed generation
-              // and to the session that won the linked reservation.
-              const current = await this.snapshotRepo.findOne({
-                snapshotId: snapshot.snapshotId, status: SnapshotStatus.READY,
-                saveState: { $ne: SnapshotSaveState.SAVING },
-                ...this.versionFilter(snapshot.persistVersion ?? 0),
-                'remoteArtifact.key': blob.key, 'remoteArtifact.sha256': blob.sha256,
-                'remoteArtifact.size': blob.size, 'remoteArtifact.pin': null,
-                ...(isLinked && { ownerSandboxId: sandboxId }),
-              } as any, scope);
-              if (!current) throw new ConflictException('Snapshot generation changed');
-              const result = await this.requireRemote().withSignedRead(blob, (url) =>
-                sandbox.directRestore!(url, target),
-              );
-              if (result.expired === true) continue;
-              if (result.bytes !== blob.size ||
-                  ![result.downloadMs, result.extractionMs].every((v) => Number.isSafeInteger(v) && v >= 0))
-                throw new ServiceUnavailableException('Invalid download result');
-              timing.transport = 'worker-s3';
-              timing.workerDownloadBytes = Number(timing.workerDownloadBytes ?? 0) + blob.size;
-              timing.workerDownloadMs = Number(timing.workerDownloadMs ?? 0) + result.downloadMs;
-              timing.acquireMs = Math.max(0, Math.round(performance.now() - start) - result.extractionMs);
-              sandbox.extractionMs = result.extractionMs;
-              return;
+            const parallel = staged;
+            staged = undefined;
+            const result = parallel
+              ? await parallel(target)
+              : await read((url) => sandbox.directRestore!(url, target));
+            if (result.expired === true || result.bytes !== blob.size ||
+                ![result.downloadMs, result.extractionMs, result.overlapMs ?? 0, result.waitForTargetMs ?? 0]
+                  .every((v) => Number.isSafeInteger(v) && v >= 0) ||
+                (result.overlapMs ?? 0) > result.downloadMs)
+              throw new ServiceUnavailableException('Invalid download result');
+            const acquiredAt = performance.now() - result.extractionMs - (result.waitForTargetMs ?? 0);
+            acquisitionDuringReplay = Math.max(0, Math.round(acquiredAt - start));
+            timing.transport = 'worker-s3';
+            timing.workerDownloadBytes = Number(timing.workerDownloadBytes ?? 0) + blob.size;
+            timing.workerDownloadMs = Number(timing.workerDownloadMs ?? 0) + result.downloadMs;
+            timing.acquireMs = Math.max(0, Math.round(acquiredAt - directStarted));
+            if (parallel) {
+              timing.missSignalMs = Math.round(directStarted - restoreStarted);
+              timing.workerOverlapMs = result.overlapMs ?? 0;
+              timing.workerWaitForTargetMs = result.waitForTargetMs ?? 0;
             }
-            throw new ServiceUnavailableException('Snapshot download refused');
+            sandbox.extractionMs = result.extractionMs;
           };
         } else {
           artifact ??= acquire();
@@ -1352,7 +1370,7 @@ export class SnapshotsService implements OnModuleInit {
         const beforeReplay = performance.now();
         await this.extractArtifact(sandbox, snapshot, sandboxId, source);
         timing.replayMs = Math.max(0, Math.round(performance.now()-beforeReplay) -
-          (typeof source === 'string' ? 0 : Number(timing.acquireMs)));
+          acquisitionDuringReplay);
         if (sandbox.extractionMs !== undefined) timing.extractMs = sandbox.extractionMs;
         if (sandbox.restoreMode === 'stage') {
           const result = await sandbox.finishRestore!();

@@ -9,6 +9,7 @@ function setup(
   version: number | undefined = 1,
   mode?: 'hit' | 'stage',
   enabled = true,
+  parallel = false,
 ) {
   const s = Object.create(SnapshotsService.prototype);
   const doc = {
@@ -56,6 +57,7 @@ function setup(
     captureVersion: 2,
     restoreVersion: 1,
     directS3Version: version,
+    parallelS3Version: parallel ? 1 : undefined,
     cacheKeys: [],
     id: 'a',
     volume: '0'.repeat(32),
@@ -74,7 +76,9 @@ function setup(
     }
     if (op === 'finish-restore')
       return { built: true, commitMs: 1, createMs: 1 };
-    if (op === 'direct-restore') return receive(args);
+    if (op === 'direct-restore' || op === 'direct-prefetch')
+      return receive(args);
+    if (op === 'direct-apply') return null;
     if (op === 'remove') return;
     throw Error(op);
   });
@@ -187,4 +191,87 @@ it('preserves local pins without a signed read', async () => {
   expect(
     x.rpc.mock.calls.find((c) => c[0] === 'create')?.[1],
   ).not.toHaveProperty('directObject');
+});
+
+it('starts exactly one signed GET while create is still pending and keeps it off the wire on a hit', async () => {
+  const x = setup(1, 'stage', true, true);
+  const rpc = x.rpc.getMockImplementation()!;
+  let allow!: () => void;
+  const created = new Promise<void>((r) => {
+    allow = r;
+  });
+  let started!: () => void;
+  const issued = new Promise<void>((r) => {
+    started = r;
+  });
+  x.rpc.mockImplementation(async (op, args, miss) => {
+    if (op === 'create') {
+      miss();
+      miss();
+      await created;
+    }
+    if (op === 'direct-prefetch') started();
+    return rpc(op, args, miss);
+  });
+  const running = x.run(true);
+  try {
+    await issued;
+    expect(x.remote.withSignedRead).toHaveBeenCalledTimes(1);
+    expect(x.rpc.mock.calls.some((c) => c[0] === 'direct-apply')).toBe(false);
+  } finally {
+    allow();
+  }
+  const result = await running;
+  expect(result.sandbox.metadata.restoreTiming).toMatchObject({
+    workerOverlapMs: 0,
+    workerDownloadBytes: 123,
+  });
+  const calls = Object.fromEntries(x.rpc.mock.calls.map(([op, p]) => [op, p]));
+  expect(calls['direct-apply'].reservation).toBe(
+    calls.create.directReservation,
+  );
+  expect(calls['direct-prefetch'].reservation).toBe(
+    calls.create.directReservation,
+  );
+  expect(calls['direct-apply']).not.toHaveProperty('url');
+  expect(calls.create).not.toHaveProperty('url');
+  expect(x.remote.acquire).not.toHaveBeenCalled();
+  const hit = setup(1, 'hit', true, true);
+  await hit.run();
+  expect(hit.remote.withSignedRead).not.toHaveBeenCalled();
+  expect(hit.receive).not.toHaveBeenCalled();
+});
+it('handles a missing informational header after a confirmed miss', async () => {
+  const x = setup(1, 'stage', true, true);
+  const rpc = x.rpc.getMockImplementation()!;
+  x.rpc.mockImplementation((op, args) => rpc(op, args));
+  await x.run();
+  expect(x.receive).toHaveBeenCalledTimes(1);
+  expect(x.remote.acquire).not.toHaveBeenCalled();
+});
+it('does not retry a rejected early GET through the controller', async () => {
+  const x = setup(1, 'stage', true, true);
+  x.receive.mockRejectedValueOnce(Error('failed verification'));
+  await expect(x.run()).rejects.toThrow('failed verification');
+  expect(x.remote.acquire).not.toHaveBeenCalled();
+  expect(x.rpc.mock.calls.some((c) => c[0] === 'remove')).toBe(true);
+});
+it('uses a fresh, serial grant if the cached image commit failed', async () => {
+  const x = setup(1, 'stage', true, true);
+  const rpc = x.rpc.getMockImplementation()!;
+  x.rpc.mockImplementation((op, args, miss) =>
+    op === 'finish-restore'
+      ? { built: false, commitMs: 0, createMs: 0 }
+      : op === 'exec'
+        ? { stdout: '0' }
+        : rpc(op, args, miss),
+  );
+  await x.run();
+  expect(x.receive).toHaveBeenCalledTimes(2);
+  expect(x.rpc.mock.calls.filter((c) => c[0] === 'direct-apply')).toHaveLength(
+    1,
+  );
+  expect(
+    x.rpc.mock.calls.filter((c) => c[0] === 'direct-restore'),
+  ).toHaveLength(1);
 });

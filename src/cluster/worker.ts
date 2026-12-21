@@ -41,6 +41,7 @@ const createSchema = z
     browserEnabled: z.boolean().optional(),
     restore: z.enum(['build', 'lookup']).optional(),
     directObject: directObject.optional(),
+    directReservation: z.string().uuid().optional(),
     // A list (including an empty one) marks a cache-only allocation.
     prewarm: z
       .array(z.string().regex(/^[a-f0-9]{64}$/))
@@ -142,7 +143,7 @@ class Worker {
     return {
       captureVersion: 2,
       restoreVersion: 1,
-      ...(this.downloads && { directS3Version: 1 }),
+      ...(this.downloads && { directS3Version: 1, parallelS3Version: 1 }),
       dockerRuntime: this.config.runtime.docker?.runtime ?? 'sysbox-runc',
       id: this.c.id,
       volume: this.volume.pin.volume,
@@ -247,7 +248,7 @@ class Worker {
       }
     }
     if (cfg.prewarm) throw Error('Cannot prewarm this image');
-    if (cfg.cacheKey) cfg.startup?.onCacheMiss?.();
+    if (cfg.cacheKey || cfg.directReservation) cfg.startup?.onCacheMiss?.();
     await this.launch(cfg);
     return undefined;
   }
@@ -257,7 +258,14 @@ class Worker {
     const container = await this.inspect(cfg.name);
     if (!cfg.restore || !container || !this.downloads || !stream.session)
       throw Error('Direct restore unavailable');
-    this.downloads.bind(cfg.name, container.Id, stream.session, cfg.directObject);
+    if (cfg.directReservation) {
+      this.downloads.attach(cfg.name, container.Id, stream.session, cfg.directReservation);
+      // A failed image commit creates a different container. Its fallback
+      // uses a fresh ticket and cannot consume the staged download twice.
+      delete cfg.directReservation;
+    } else {
+      this.downloads.bind(cfg.name, container.Id, stream.session, cfg.directObject);
+    }
   }
 
   private async finish(name: string, stream: ServerHttp2Stream) {
@@ -314,7 +322,14 @@ class Worker {
     if (cfg.restore) {
       cfg.startup = {
         timings: {},
-        onCacheMiss: () => stream.additionalHeaders({ ':status': 103, 'operator-cache': 'miss' }),
+        onCacheMiss: () => {
+          if (cfg.directReservation) {
+            if (!cfg.directObject || !this.downloads || !stream.session)
+              throw Error('Direct restore unavailable');
+            this.downloads.reserve(cfg.name, stream.session, cfg.directObject, cfg.directReservation);
+          }
+          stream.additionalHeaders({ ':status': 103, 'operator-cache': 'miss' });
+        },
       };
     }
     this.checkName(cfg.name);
@@ -437,6 +452,12 @@ class Worker {
         return this.allocate(args, stream);
       });
     const name = args.name;
+    if (op === 'direct-prefetch') {
+      // Deliberately outside the create queue. There need not be a container yet.
+      if (!this.downloads) throw Error('Direct restore unavailable');
+      const result = await this.downloads.prefetch(args, stream);
+      return reply(stream, result);
+    }
     if (op === 'finish-restore') {
       // The stage still accounts for its capacity. A cache-only commit never
       // relaunches a sandbox, so only publishing its image needs the queue.
@@ -505,6 +526,12 @@ class Worker {
     if (handle.status !== 'running') throw Error('Not running');
     const box = await handle.connect();
     switch (op) {
+      case 'direct-apply': {
+        if (!this.downloads) throw Error('Direct restore unavailable');
+        this.downloads.apply(args, info.Id, stream, box, async () =>
+          Date.now() - this.lastContact < 15000 && (await this.inspect(name))?.Id === info.Id);
+        return reply(stream);
+      }
       case 'direct-restore': {
         if (!this.downloads) throw Error('Direct restore unavailable');
         const result = await this.downloads.restore(args, info.Id, stream, box, async () =>

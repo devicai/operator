@@ -159,11 +159,17 @@ Use the **actual HTTPS bucket URL** and optional key prefix with a trailing slas
 
 The controller keeps S3 credentials. A cache hit needs no signature or object request. After a confirmed miss, the controller rechecks the committed version and linked owner, signs a GET valid for 120 seconds and sends it in the mTLS RPC body. Treat the URL as a bearer secret until expiry. Never log request bodies, full URLs or HTTPS debug traces. A 401 or 403 permits one new signature after revalidation. A failed transfer or checksum fails the restore without retrying through the controller.
 
+Workers advertising `parallelS3Version: 1` reserve the read before reporting a cache miss over the existing HTTP/2 link. The controller starts signing on that signal and sends `direct-prefetch` while Docker launches the container. The worker keeps verified bytes private until `direct-apply` supplies the target for the same reservation, container and mTLS session. Either operation can finish first. A failed create, removal, disconnect or timeout cancels a pending read and releases its scratch space. A failed image commit uses a fresh grant for the replacement container. Restores also work if the informational response is missing. In that case the final create response confirms the miss.
+
+Older direct-download peers continue to use sequential reads, and no additional setting is required for parallel reads. During a rolling upgrade the controller sends the new reservation field only to peers advertising support.
+
 The worker associates the digest, size and codec with the allocation, container and control session. It stages the compressed object on its private volume, rejects size and SHA-256 mismatches before extraction and decompresses Zstandard locally. The staging limit is shared across concurrent downloads, with a further 64 MiB free-space margin. Size it for peak concurrent demand. The worker limits Zstandard output with `maxExpandedMib` (default 16384). The download timeout is four minutes with a 30-second socket inactivity limit. Keep the existing sandbox disk limits for extraction. Separate concurrent cold allocations may each download the same generation.
 
 Roll out worker configuration first. Until both roles opt in the existing transfer path remains active. Workers without this capability, local pins, forced reads during a save, prewarming, exports and saves keep their existing paths. Disable `directWorkerDownload` on the controller to roll back. An invalid configured destination fails closed on a direct read.
 
 For a direct transfer, `metadata.restoreTiming.transport` is `worker-s3`. `workerDownloadBytes` counts verified compressed bytes and `workerDownloadMs` includes local staging and verification. `acquireMs` includes signing and coordination. `replayMs` excludes this acquisition time. The first restore can include an image commit. Check `cache` for `built`, `hit` or `bypass` on each new sandbox.
+
+On a parallel miss, `workerOverlapMs` measures how much of the worker download and verification happened before the new container was bound to its reservation. `workerWaitForTargetMs` measures time the verified file spent waiting for the extraction target, including control RPC latency. Both are worker-local intervals. Do not add these fields to the total or interpret overlap as measured time saved. The end-to-end comparison must use the API response times.
 
 ### Restore measurements
 

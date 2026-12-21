@@ -252,3 +252,116 @@ it('refuses staging when the volume has no space', async () => {
     spy.mockRestore();
   }
 });
+
+describe('downloads during container creation', () => {
+  const reservation = 'b7cc6296-7b67-437b-afe1-972df7c523a2';
+  const fetch = { name: body.name, reservation, url };
+  const target = { name: body.name, reservation, target: body.target };
+  const attach = () =>
+    manager.attach(body.name, 'created', session as any, reservation);
+  const apply = () => manager.apply(target, 'created', stream(), box, current);
+  beforeEach(() =>
+    manager.reserve(body.name, session as any, data(), reservation),
+  );
+
+  it('starts the GET before Docker returns, then verifies and applies exactly once', async () => {
+    let opened!: () => void;
+    const issued = new Promise<void>((resolve) => {
+      opened = resolve;
+    });
+    (get as jest.Mock).mockImplementationOnce((_url, _opts, cb) => {
+      opened();
+      cb(
+        Object.assign(Readable.from([payload]), {
+          statusCode: 200,
+          headers: {},
+        }),
+      );
+      return Object.assign(new EventEmitter(), { setTimeout: jest.fn() });
+    });
+    const inFlight = manager.prefetch(fetch, stream());
+    await issued;
+    expect(manager.reservedBytes).toEqual(payload.length);
+    expect(box.extractArchive).not.toHaveBeenCalled();
+    expect(apply).toThrow();
+    await expect(manager.prefetch(fetch, stream())).rejects.toThrow();
+    attach();
+    expect(attach).toThrow();
+    expect(() =>
+      manager.apply(target, 'other', stream(), box, current),
+    ).toThrow();
+    expect(() =>
+      manager.apply(
+        target,
+        'created',
+        { ...stream(), session: {} },
+        box,
+        current,
+      ),
+    ).toThrow();
+    apply();
+    expect(apply).toThrow();
+    await expect(inFlight).resolves.toMatchObject({
+      expired: false,
+      bytes: payload.length,
+      overlapMs: expect.any(Number),
+    });
+    expect(box.extractArchive).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('remembers the target when the signature arrives after Docker', async () => {
+    attach();
+    apply();
+    expect(box.extractArchive).not.toHaveBeenCalled();
+    respond(403);
+    respond();
+    await expect(manager.prefetch(fetch, stream())).resolves.toEqual({
+      expired: true,
+    });
+    await expect(manager.prefetch(fetch, stream())).resolves.toMatchObject({
+      overlapMs: 0,
+      expired: false,
+    });
+    expect(box.extractArchive).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not deliver a corrupt object even with a ready target', async () => {
+    attach();
+    apply();
+    respond(200, Buffer.from('test Body'));
+    await expect(manager.prefetch(fetch, stream())).rejects.toThrow(
+      'Direct snapshot restore failed',
+    );
+    expect(box.extractArchive).not.toHaveBeenCalled();
+  });
+
+  it('releases the reserved bytes if creation is cancelled while waiting for a target', async () => {
+    respond();
+    const waiting = manager.prefetch(fetch, stream());
+    const rejected = expect(waiting).rejects.toThrow(
+      'Direct snapshot restore failed',
+    );
+    // Wait for the worker to finish verifying the archive before cancelling.
+    const ticket = (manager as any).tickets.get(body.name);
+    for (let i = 0; i < 100 && !ticket.ready.listenerCount('attached'); i++)
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    expect(ticket.ready.listenerCount('attached')).toBe(1);
+    manager.cancel(body.name);
+    await rejected;
+    expect(box.extractArchive).not.toHaveBeenCalled();
+    expect(attach).toThrow();
+  });
+
+  it('rejects stale reservation IDs on the same connection', async () => {
+    manager.reserve(
+      body.name,
+      session as any,
+      data(),
+      '9e4f257c-e521-4a19-8975-a81aa449044d',
+    );
+    await expect(manager.prefetch(fetch, stream())).rejects.toThrow();
+    expect(attach).toThrow();
+    expect(get).not.toHaveBeenCalled();
+  });
+});

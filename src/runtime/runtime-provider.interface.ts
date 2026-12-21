@@ -21,6 +21,7 @@ export interface DirectObject {
 export type DirectTarget = {command: string} | {guestPath: string};
 export type DirectResult = { expired: true } | {
   expired: false; bytes: number; downloadMs: number; extractionMs: number;
+  overlapMs?: number; waitForTargetMs?: number;
 };
 
 /** Process-local restore context. Never serialize callbacks on the worker link. */
@@ -29,6 +30,7 @@ export interface RestoreStartup {
   parallelIngress?: boolean;
   ingressAttached?: boolean;
   directObject?: DirectObject;
+  readDirect?: (send: (url: string) => Promise<DirectResult>) => Promise<DirectResult>;
   onCacheMiss?: () => void;
   onReady?: () => void;
 }
@@ -199,6 +201,7 @@ export interface RuntimeSandbox {
   /** Exact effective numeric root from Docker inspect. Still checked inside tar. */
   rootArchive?: boolean;
   restoreMode?: 'hit' | 'stage';
+  applyDirect?(target: DirectTarget): Promise<DirectResult>;
   directRestore?(url: string, target: DirectTarget): Promise<DirectResult>;
   finishRestore?(): Promise<{built:boolean; commitMs:number; createMs:number}>;
   extractionMs?: number;

@@ -23,6 +23,7 @@ import {
 import { Link, receiveWindow, setReceiveWindow, Unavailable } from './wire';
 import { RemoteBox } from './remote-box';
 import {
+  DirectResult,
   ManagedSandboxInfo,
   RuntimeProvider,
   RuntimeSandboxConfig,
@@ -361,6 +362,7 @@ export class ControllerRuntime implements RuntimeProvider {
     if (!r || r.deadline < Date.now())
       throw new Unavailable('Placement expired');
     const pin = placement(cfg.name);
+    let cancelled = false;
     try {
       const peer = this.peer(pin);
       r.deadline = Date.now() + 300000;
@@ -368,6 +370,21 @@ export class ControllerRuntime implements RuntimeProvider {
       const modern = peer.status?.restoreVersion === 1;
       const directObject = modern && peer.status?.directS3Version === 1
         ? restore?.directObject : undefined;
+      const readDirect = directObject && peer.status?.parallelS3Version === 1
+        ? restore?.readDirect : undefined;
+      const reservation = readDirect && randomUUID();
+      let pending: Promise<DirectResult> | undefined;
+      const onDirectMiss = () => {
+        if (pending || !readDirect || cancelled) return;
+        // An informational 103 follows admission and a confirmed cache miss.
+        // This RPC holds the verified file open until direct-apply supplies
+        // the extraction target for this exact allocation.
+        pending = readDirect((url) => {
+          if (cancelled || this.peer(pin) !== peer) throw new Unavailable();
+          return peer.link.rpc<DirectResult>('direct-prefetch', { name: cfg.name, reservation, url });
+        });
+        void pending.catch(() => undefined);
+      };
       const lookup = !!(restore && r.cacheKey && !r.protect &&
         this.demand.lookupOnly(this.c.restorePolicy, r.cacheKey));
       // Older workers lack lookup-only. On a cold inventory bypass staging
@@ -385,6 +402,7 @@ export class ControllerRuntime implements RuntimeProvider {
         {
           ...(key && { cacheKey: key }),
           ...(directObject && { directObject }),
+          ...(reservation && { directReservation: reservation }),
           ...(restore && modern && { restore: lookup ? 'lookup' : 'build' }),
           ...(r.protect && { prewarm: r.protect }),
           name: cfg.name,
@@ -398,7 +416,7 @@ export class ControllerRuntime implements RuntimeProvider {
           exposedHttpPort: cfg.exposedHttpPort ?? this.previewPort,
           browserEnabled: cfg.browserEnabled,
         },
-        !directObject && modern && key ? restore?.onCacheMiss : undefined,
+        reservation ? onDirectMiss : !directObject && modern && key ? restore?.onCacheMiss : undefined,
       );
       const elapsed = performance.now() - started;
       if (this.peer(pin) !== peer) throw new Unavailable();
@@ -422,6 +440,19 @@ export class ControllerRuntime implements RuntimeProvider {
         this.poll(pin.workerId, peer),
       );
       if (directObject && response?.mode !== 'hit') {
+        // A final miss is also authoritative if no informational header arrived.
+        if (reservation && !pending) onDirectMiss();
+        if (pending) {
+          const result = pending;
+          box.applyDirect = async (target) => {
+            if (this.peer(pin) !== peer) throw new Unavailable();
+            const [download] = await Promise.all([
+              result,
+              peer.link.rpc('direct-apply', { name: cfg.name, reservation, target }),
+            ]);
+            return download;
+          };
+        }
         box.directRestore = (url, target) => {
           if (this.peer(pin) !== peer) throw new Unavailable();
           return peer.link.rpc('direct-restore', { name: cfg.name, url, target });
@@ -429,6 +460,9 @@ export class ControllerRuntime implements RuntimeProvider {
       }
       box.rootArchive = modern && response?.rootArchive === true;
       return box;
+    } catch (error) {
+      cancelled = true;
+      throw error;
     } finally {
       this.cancel(cfg.name);
     }
