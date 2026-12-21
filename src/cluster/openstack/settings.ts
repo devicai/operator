@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
+import { forecastPolicy } from './forecast';
 
 const positive = z.number().int().positive().max(2147483647);
 export const capacity = z
@@ -63,6 +64,7 @@ const common = z
     minWorkers: z.number().int().min(0).max(100).default(0),
     minimumLifetimeSeconds: positive.default(900),
     cooldownSeconds: positive.min(30).default(300),
+    forecast: forecastPolicy.optional(),
   })
   .strict();
 

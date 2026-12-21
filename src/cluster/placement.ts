@@ -57,6 +57,8 @@ export function rank(
   pin?: Pin,
   key?: string,
 ) {
+  // The preferred tier wins only among compatible, eligible placements.
+  const preferred = (w: WorkerStatus) => Number(!!c.preferredWorkers?.includes(w.id));
   const score = (w: WorkerStatus) =>
     Math.max(...dimensions.map((k) => (w.used[k] + need[k]) / w.capacity[k]));
   const warm = (w: WorkerStatus) =>
@@ -75,6 +77,7 @@ export function rank(
     )
     .sort(
       (a, b) =>
+        preferred(b) - preferred(a) ||
         warm(b) - warm(a) ||
         score(a) - score(b) ||
         latency(a) - latency(b) ||

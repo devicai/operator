@@ -140,3 +140,5 @@ QA_AUTO_RETIRE=1 node test/integration/cluster/openstack.cjs
 ```
 
 The tests use the real API, TLS worker, Docker sandbox, Redis and MongoDB. They emulate Keystone, Nova, S3 and the host probes. The local test worker checks that Operator requested Sysbox and runs containers with local `runc`. The priority tests use a temporary MongoDB to check regional routing, deletion barriers, controller restarts, ambiguity and limits. The Docker runs exercise the flat configuration with manual retirement and the priority list with automatic retirement. Before production, verify the prepared image, actual Sysbox behavior, project permissions, network rules, cloud-init, a portable restore and billed deletion on a single isolated host.
+
+See [local preference, overflow and demand forecasts](local-first.md) for a controller sharing a host with a static worker.

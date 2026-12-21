@@ -30,7 +30,10 @@ snapshots:
 cluster:
   role: control-plane
   platform: linux/x64
+  # For local-first overflow, replace this list with [local] and enable
+  # preferredWorkers below. Configure the local worker independently.
   workers: []
+  # preferredWorkers: [local]
   listen: "${OPERATOR_PRIVATE_BIND_ADDRESS}"
   port: 9443
   ca: /run/operator/worker-issuer.pem
@@ -51,6 +54,15 @@ cluster:
     bootSeconds: 600
     minimumLifetimeSeconds: 900
     cooldownSeconds: 300
+    # With auto enabled and a static worker, report historical demand
+    # without creating machines until a real request needs capacity.
+    # forecast:
+    #   mode: observe
+    #   horizonSeconds: 180
+    #   historyWindows: 480
+    #   minWindows: 20
+    #   maxFreePercent: 20
+    #   minProbabilityPercent: 70
 
     # First eligible entry wins. Move a whole entry to change its priority.
     # Rates and usable capacity are examples. Check regional IDs, image

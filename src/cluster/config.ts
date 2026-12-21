@@ -23,6 +23,7 @@ const cluster = z.discriminatedUnion('role', [
       role: z.literal('control-plane'),
       listen: z.string().min(1).default('127.0.0.1'),
       workers: z.array(id),
+      preferredWorkers: z.array(id).min(1).optional(),
       restorePolicy: z.enum(['always', 'adaptive', 'direct']).optional(),
       preferLowLatency: z.boolean().optional(),
       openstack: openstack.optional(),
@@ -138,6 +139,11 @@ export function validateCluster(config: ModuleConfig) {
       throw Error('Configure traffic.egress on every worker');
     if (!c.workers.length && !c.openstack)
       throw Error('A static cluster needs at least one worker');
+    if (c.preferredWorkers && (new Set(c.preferredWorkers).size !== c.preferredWorkers.length ||
+        c.preferredWorkers.some(id => !c.workers.includes(id))))
+      throw Error('Preferred workers must be distinct static workers');
+    if (c.openstack?.forecast && (!c.openstack.auto || !c.workers.length))
+      throw Error('Forecast requires automatic scaling with static workers');
     if (c.openstack) {
       if (
         !s?.s3?.enabled ||

@@ -129,6 +129,35 @@ it('commits immutable verified data and rejects wrong volumes, paths and partial
   }
 });
 
+describe('local first placement', () => {
+  const local = { ...cp, preferredWorkers: ['a'] };
+  it('prefers a local fit over a warm remote, but respects remote volume pins', () => {
+    const a = { ...worker('a'), used: need };
+    const b = { ...worker('b'), cacheKeys: ['current'] };
+    expect(rank(cp, [a, b], need, undefined, 'current')).toBe(b);
+    expect(rank(local, [b, a], need, undefined, 'current')).toBe(a);
+    expect(rank(local, [a, b], need)).toBe(a);
+    const pin = { workerId: 'b', volume: b.volume };
+    expect(rank(local, [a, b], need, pin)).toBe(b);
+    expect(rank(local, [a], need, pin)).toBeUndefined();
+    expect(rank(local, [b], need)).toBe(b);
+  });
+  it('spills on each constraint and immediately returns when capacity is free', () => {
+    const a = worker('a'), b = worker('b');
+    for (const k of Object.keys(capacity) as (keyof typeof capacity)[]) {
+      expect(rank(local, [{ ...a, used: { ...empty(), [k]: capacity[k] } }, b], need)).toBe(b);
+    }
+    expect(rank(local, [{ ...a, draining: true }, b], need)).toBe(b);
+    expect(rank(local, [{ ...a, freeDiskMib: 0 }, b], need)).toBe(b);
+    expect(rank(local, [a, b], need)).toBe(a);
+  });
+  it('rejects unknown or duplicate priority identities', () => {
+    expect(() => validateCluster(config(local, base))).not.toThrow();
+    for (const preferredWorkers of [[], ['other'], ['a', 'a']])
+      expect(() => validateCluster(config({ ...cp, preferredWorkers }, base))).toThrow();
+  });
+});
+
 describe('optional restore latency tie breaker', () => {
   const policy = { ...cp, preferLowLatency: true };
   const a = { ...worker('a'), launchMs: 2000 };
