@@ -14,11 +14,25 @@ trap cleanup EXIT
 flags=(--pull=never --network=none --runtime=sysbox-runc --cap-drop=ALL
        --security-opt=no-new-privileges --security-opt=apparmor=docker-default
        --pids-limit=512 --entrypoint=/bin/sh)
+# The opt-in only tolerates extra names in sysfs on affected Sysbox hosts.
+# Always check the network namespace and routes inside every launch.
+if [[ ${OPERATOR_ALLOW_SYSFS_NAMES:-false} == true ]]; then
+  flags+=(--env OPERATOR_ALLOW_SYSFS_NAMES=true)
+else
+  flags+=(--env OPERATOR_ALLOW_SYSFS_NAMES=false)
+fi
 checks=$(cat <<'CHECKS'
 set -eu
 node --version
 test ! -e /var/run/docker.sock
-test "$(ls /sys/class/net)" = lo
+test "$(awk -F: 'NR>2 {gsub(/ /,"",$1); print $1}' /proc/net/dev)" = lo
+test "$(wc -l </proc/net/route)" -eq 1
+test -d /sys/class/net/lo
+names=$(ls /sys/class/net)
+if [ "$names" != lo ]; then
+  echo "WARNING: unexpected interface names in sysfs" >&2
+  test "${OPERATOR_ALLOW_SYSFS_NAMES:-false}" = true
+fi
 grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
 grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
 grep -Eq '^Seccomp:[[:space:]]+2$' /proc/self/status
