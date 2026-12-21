@@ -2858,7 +2858,16 @@ export class SnapshotsService implements OnModuleInit {
       `set -- ${networkExcludes}`,
       `if ! tar --version 2>/dev/null | grep -q 'GNU tar'; then exec ${tar} "$@"; fi`,
       'set -- --anchored --no-wildcards "$@"',
-      `if [ "$(id -u)" = 0 ]; then exec ${tar} "$@"; fi`,
+      'if [ "$(id -u)" = 0 ]; then',
+      // GNU tar infers ownership privileges from uid 0. Application-mode
+      // sandboxes drop all capabilities, including CAP_CHOWN. Check in
+      // the guest so the same command works on remote workers.
+      "  if grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status 2>/dev/null &&",
+      "     grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status 2>/dev/null; then",
+      '    set -- --no-same-owner "$@"',
+      '  fi',
+      `  exec ${tar} "$@"`,
+      'fi',
       'dirs=$(mktemp)',
       `trap 'rm -f "$dirs"' EXIT`,
       `tar --quoting-style=literal -tf ${sh(archive)} | while IFS= read -r entry; do`,
