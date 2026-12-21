@@ -9,3 +9,10 @@ coverage/
 .idea/
 .vscode/
 config.yml
+# Local Packer runs and site-specific input
+*.pkrvars.hcl
+*.pkrvars.json
+worker-manifest.json
+packer_cache/
+worker-catalog.yml
+operator.tar

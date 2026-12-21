@@ -17,3 +17,12 @@ config.yml
 .DS_Store
 .idea
 .vscode
+*.pkrvars.hcl
+*.pkrvars.json
+**/*.pkrvars.hcl
+**/*.pkrvars.json
+worker-manifest.json
+packer_cache/
+worker-catalog.yml
+operator.tar
+**/operator.tar

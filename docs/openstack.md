@@ -8,6 +8,8 @@ One pool uses one Keystone identity endpoint, one project and one set of credent
 
 ## Prepare a worker image
 
+For repeatable candidate builds, see [portable worker images and the direct S3 restore plan](worker-images.md). The image inventory is separate from the live pool configuration.
+
 Create a private Linux image for the selected region and platform. Use a disposable builder with cloud-init configured for the OpenStack datasource. The image must already contain Docker, Sysbox, Python 3, OpenSSL, systemd with journald, the matching Operator image and the permitted sandbox images. Preloading these avoids registry pulls during a burst.
 
 1. Copy [operator-enroll](../deploy/openstack/operator-enroll) to `/usr/local/sbin/operator-enroll` with mode 0755 and [operator-worker.service](../deploy/openstack/operator-worker.service) to `/etc/systemd/system/`. Keep the service disabled until enrollment.
