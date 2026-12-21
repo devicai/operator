@@ -539,6 +539,7 @@ export interface S3Config {
   region?: string;
   endpoint?: string;
   forcePathStyle?: boolean;
+  directWorkerDownload?: boolean;
   prefix?: string;
   accessKeyId?: string;
   secretAccessKey?: string;

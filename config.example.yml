@@ -144,6 +144,8 @@ snapshots:
     region: ${OPERATOR_S3_REGION:-us-east-1}
     prefix: snapshots
     forcePathStyle: true
+    # Control plane only. Configure cluster.directS3 on workers first (docs/control-plane.md).
+    directWorkerDownload: false
     accessKeyId: ${OPERATOR_S3_ACCESS_KEY_ID:-}
     secretAccessKey: ${OPERATOR_S3_SECRET_ACCESS_KEY:-}
     sessionToken: ${OPERATOR_S3_SESSION_TOKEN:-}

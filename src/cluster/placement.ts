@@ -4,6 +4,8 @@ export type Capacity = WorkerConfig['capacity'];
 export interface WorkerStatus {
   captureVersion?: number;
   restoreVersion?: number;
+  directS3Version?: number;
+  parallelS3Version?: number;
   // Computed by the controller, never accepted from a heartbeat.
   launchMs?: number;
   dockerRuntime?: 'sysbox-runc' | 'runc';
