@@ -2,9 +2,11 @@
 
 This experimental pool belongs to the existing [single control plane](control-plane.md). Static workers keep their identities and local snapshots. OpenStack hosts run the same Docker worker and accept portable S3 restores and new sandboxes. Omitting `cluster.openstack` leaves all provisioning routes and policies disabled.
 
+For a native Hetzner account or a mixed pool, see [Hetzner Cloud workers](hetzner.md). The optional helper runs on the controller. Existing OpenStack installations retain their configuration.
+
 ## Scope of a pool
 
-A pool has one default Keystone account and can use additional OpenStack projects and providers. Each project has its own credentials, token cache and compute catalog. The controller shares worker, start and hourly limits across all targets. Every managed VM still uses Nova. Existing workers enrolled with explicit certificates remain independent of Nova.
+A pool has one default account and can use additional named accounts. Each OpenStack project has its own Keystone credentials, token cache and compute catalog. The controller shares worker, start and hourly limits across all targets, including optional Hetzner accounts. Workers enrolled with explicit certificates remain independent of cloud provisioning.
 
 ## Prepare a worker image
 
@@ -95,10 +97,10 @@ Copy [control-plane.example.yml](../deploy/openstack/control-plane.example.yml) 
 
 By default the first eligible entry in `cluster.openstack.priorities` wins. Moving an entry changes the order for new launches after a controller restart. Enable `rankByCost` to sort eligible machines by their projected bill. The example tries D2-8 in GRA11, SBG5 and RBX-A, then C3-4 and C3-8 in GRA11. Remove any region without a prepared image, connectivity or permission to process the workload. Check regional availability and rates before use.
 
-- Use 1–100 distinct combinations of `cloud`, `region` and `flavorId`. Each entry includes its own image UUID, network UUID, security group, usable capacity and hourly rate. The optional `flavorName` is a display label. Nova receives `flavorId`. Check the image's minimum disk requirement against each flavor.
+- Use 1–100 distinct combinations of `cloud`, `region` and `flavorId`. Each OpenStack entry includes its own image UUID, network UUID, security group, usable capacity and hourly rate. The [Hetzner configuration](hetzner.md#configuration) uses native decimal IDs. The optional `flavorName` is a display label. Nova receives `flavorId`. Check the image's minimum disk requirement against each flavor.
 - The previous single-machine YAML still works. Use either the flat machine fields or the list. Drain active workers created by a pre-priorities controller before switching to a list. They lack a stored machine profile. New records keep their chosen region, image, capacity and rate even across configuration changes. A changed list stops pending retries of the previous policy.
 - Existing sessions, static pins and ready workers retain normal placement precedence. For a new VM, Operator skips options that cannot fit the demand or remaining budget, or whose region has no public compute endpoint in the authenticated catalog. Skips consume no starts. The controller reserves budget for the remaining minimum at the cheapest configured rate.
-- Each Nova create attempt counts toward the deployment's rolling `maxStartsPerHour`, including rejected and failed builds. Leave enough starts to reach the last choice. `maxWorkers` and `maxHourlyEur` apply across all regions. Time spent booting and waiting for removal counts in the estimate.
+- Each provider create attempt counts toward the deployment's rolling `maxStartsPerHour`, including rejected and failed builds. Leave enough starts to reach the last choice. `maxWorkers` and `maxHourlyEur` apply across all regions. Time spent booting and waiting for removal counts in the estimate.
 
 ### Use a second OpenStack project
 
@@ -135,7 +137,7 @@ priorities:
 
 Omit `cloud` to select `default`. Use a unique lowercase name beginning with a letter, followed by up to 30 lowercase letters, digits or underscores. The controller reads the corresponding uppercased prefix. For `reserve`, set `OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_ID` and `OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_SECRET`, or `OPERATOR_OS_RESERVE_USERNAME`, `OPERATOR_OS_RESERVE_PASSWORD` and optionally `OPERATOR_OS_RESERVE_USER_DOMAIN_NAME`. An incomplete account fails startup. The controller never fills gaps with default credentials.
 
-Drain legacy workers without a stored cloud identity before adding another account. For new workers, each attempt records the cloud name, project, a fingerprint of the Keystone URL and project, the regional target and the server ID when known. Credentials may rotate within that project. Remove launch targets first and keep their account definitions until all associated machines are retired. If a cloud disappears or its identity changes, restore its original mapping before restarting. A changed target list stops pending retries. Drain all named accounts before rolling back to a controller that only supports the default project.
+Drain legacy workers without a stored cloud identity before adding another account. For new workers, each attempt records the provider, cloud, project, account fingerprint, regional target and server ID when known. OpenStack binds credentials to the Keystone URL and project, allowing rotation within that project. Drain Hetzner workers before rotating their project token. Remove launch targets first and keep their account definitions until all associated machines are retired. If a cloud disappears or its identity changes, restore its original mapping before restarting. A changed target list stops pending retries. Drain all named accounts before rolling back to a controller that only supports the default project.
 
 ### Compare estimated cost
 
@@ -172,7 +174,7 @@ Set `auto: true` to respond to demand. `minWorkers` counts ready managed workers
 - The default minimum lifetime is 15 minutes from the time an automatic worker joins. The five-minute idle cooldown can overlap this interval. A worker idle since minute 5 can begin draining at minute 15. If it becomes idle at minute 13, it can begin draining at minute 18. Explicit settings take precedence.
 - Draining blocks new reservations. Operator waits for MongoDB ownership, recovery and pending saves to clear, then requires a matching live worker to confirm no containers or restore stages remain. Stopped containers can wait for the existing orphan sweep. A disconnected worker that had joined stays reserved for recovery. Never infer an empty disk from a missing heartbeat.
 - During boot, the controller checks Nova for asynchronous build failures. A verified `ERROR` before enrollment triggers cleanup with reason `Nova build failed`. A missing server or an API error alone cannot trigger early cleanup. The failed attempt still counts toward `maxStartsPerHour`.
-- A host that missed the boot deadline before admission can be removed without a worker acknowledgment. Every deletion requires matching Nova identity and metadata. The host counts against limits until Nova confirms absence. Automatic scale-in applies only to automatically created workers. Drain manually before disabling the pool, changing profile or replacing the controller database.
+- A host that missed the boot deadline before admission can be removed without a worker acknowledgment. Every deletion requires matching provider identity and metadata. The host counts against limits until the provider confirms absence. Automatic scale-in applies only to automatically created workers. Drain manually before disabling the pool, changing profile or replacing the controller database.
 
 The configured EUR rates are estimates. Status meters elapsed time from request through confirmed removal, including boot and cooldown. `hourlyEurPerFullSlot` divides the configured hourly rate by slots at full occupancy. Include any fixed IP and storage costs in the configured rate. The elapsed-time meter excludes billing increments, transfer, discounts and S3 requests. This version creates ordinary Nova servers using the configured regional priorities. It does not bid for spot capacity or handle provider eviction notifications.
 

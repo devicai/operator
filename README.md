@@ -901,6 +901,8 @@ Omitting `cluster` keeps the standalone service. A [single control plane and Doc
 
 The optional [OpenStack pool](docs/openstack.md) provisions Docker workers manually or on demand. It requires S3 and explicit capacity and cost limits. Use the [YAML example](deploy/openstack/control-plane.example.yml) to [prioritize regions and machine types](docs/openstack.md#order-regions-and-machine-types) for new workers. You can [route launches across OpenStack projects](docs/openstack.md#use-a-second-openstack-project) and [compare projected costs](docs/openstack.md#compare-estimated-cost). Each managed worker must pass the [host checks](docs/openstack.md#required-host-profile) for Linux 6.8 or newer, Docker `overlay2` with AppArmor and seccomp, Sysbox in application mode with ID-mapped OverlayFS and a local restore cache. Existing standalone and static deployments keep their current behavior.
 
+The optional [Hetzner Cloud adapter](docs/hetzner.md) uses the official SDK to manage workers in the same pool. The [mixed YAML example](deploy/hetzner/control-plane.example.yml) shows how to compare OpenStack and Hetzner offers. Automatic launches are disabled in the example.
+
 ## Roadmap
 
 Planned improvements:

@@ -1,11 +1,13 @@
 import { digest } from './enrollment';
+import { Hetzner } from './hetzner';
+import type { WorkerProvider } from './provider';
 import { identity, Nova } from './nova';
 import { cloudScope, type OpenStackSettings } from './settings';
 
 interface Client {
   project: string;
   scope: string;
-  nova: Nova;
+  provider: WorkerProvider;
 }
 
 // Each account owns its authentication, token cache and service catalog.
@@ -15,10 +17,41 @@ export class Clouds {
 
   constructor(c: OpenStackSettings, env: NodeJS.ProcessEnv) {
     const accounts = [
-      { name: 'default', authUrl: c.authUrl, projectId: c.projectId },
+      {
+        name: 'default',
+        provider: c.provider,
+        authUrl: c.authUrl,
+        projectId: c.projectId,
+      },
       ...('clouds' in c ? (c.clouds ?? []) : []),
     ];
+    const hetznerTokens = new Set<string>();
     for (const account of accounts) {
+      if (account.provider === 'hcloud') {
+        const key =
+          account.name === 'default'
+            ? 'HCLOUD_TOKEN'
+            : 'OPERATOR_HCLOUD_' + account.name.toUpperCase() + '_TOKEN';
+        const token = env[key];
+        if (!token) throw Error('Missing ' + key);
+        if (hetznerTokens.has(token))
+          throw Error('Repeated Hetzner project token');
+        hetznerTokens.add(token);
+        this.clients.set(account.name, {
+          project: account.projectId,
+          // A different token may silently point to a different project.
+          // Never interpret that project's 404 as a successful removal.
+          scope: digest(JSON.stringify([cloudScope(account), token])),
+          provider: new Hetzner(
+            env.OPERATOR_HCLOUD_BIN ?? '/usr/local/bin/operator-hcloud',
+            token,
+            c.deployment,
+            c.enrollmentUrl,
+          ),
+        });
+        continue;
+      }
+      if (!account.authUrl) throw Error('Missing Keystone URL');
       const prefix =
         account.name === 'default'
           ? 'OS_'
@@ -38,8 +71,13 @@ export class Clouds {
       this.clients.set(account.name, {
         project: account.projectId,
         scope: digest(cloudScope(account)),
-        nova: new Nova(
-          { ...c, authUrl: account.authUrl, projectId: account.projectId },
+        provider: new Nova(
+          {
+            deployment: c.deployment,
+            enrollmentUrl: c.enrollmentUrl,
+            authUrl: account.authUrl,
+            projectId: account.projectId,
+          },
           auth,
         ),
       });
@@ -48,7 +86,7 @@ export class Clouds {
 
   get(name = 'default') {
     const client = this.clients.get(name);
-    if (!client) throw Error('Missing OpenStack cloud for existing worker');
+    if (!client) throw Error('Missing cloud for existing worker');
     return client;
   }
 }

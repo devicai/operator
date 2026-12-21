@@ -12,7 +12,7 @@ import type { ControllerRuntime } from '../controller';
 import { Capacity, dimensions, fits } from '../placement';
 import { digest, issue } from './enrollment';
 import { Clouds } from './clouds';
-import { MissingRegion, ProviderError } from './nova';
+import { MissingRegion, LaunchRejected, type ProviderName } from './provider';
 import {
   compatibleWorker,
   failureReason,
@@ -22,12 +22,14 @@ import {
 import {
   launchOrder,
   projectedCost,
+  targetProvider,
   type LaunchTarget,
   type OpenStackSettings,
 } from './settings';
 
 type Outcome = 'removed' | 'rejected';
 interface Account {
+  provider?: ProviderName;
   // Absent on single-cloud records written before account pinning.
   cloud?: string;
   scope?: string;
@@ -225,6 +227,10 @@ export class OpenStackPool {
         this.running = false;
       });
   }
+  private providerName(h: Host) {
+    return h.provider === 'hcloud' ? 'Hetzner' : 'Nova';
+  }
+
   private provider(h: Host) {
     const target = this.option(h);
     const client = this.clouds.get(h.cloud);
@@ -233,6 +239,8 @@ export class OpenStackPool {
     if (
       h.deployment !== this.c.deployment ||
       h.project !== client.project ||
+      (h.provider ?? 'openstack') !== client.provider.kind ||
+      client.provider.kind !== targetProvider(target) ||
       h.region !== target.region ||
       (h.cloud ?? 'default') !== (target.cloud ?? 'default') ||
       (!legacy && h.scope !== client.scope)
@@ -240,7 +248,7 @@ export class OpenStackPool {
       throw Error(
         'Drain the existing OpenStack pool before changing cloud, project, region or deployment',
       );
-    return client.nova;
+    return client.provider;
   }
 
   private async active() {
@@ -339,10 +347,9 @@ export class OpenStackPool {
         option.hourlyEur > remaining + 1e-10
       )
         continue;
-      // Resolve the region before persisting a billable attempt. No POST was
-      // sent if Keystone has no public compute endpoint for this region.
+      // Resolve the account before persisting a potentially billable attempt.
       try {
-        await this.clouds.get(option.cloud).nova.connect(option.region);
+        await this.clouds.get(option.cloud).provider.preflight(option);
       } catch (e) {
         if (!(e instanceof MissingRegion)) throw e;
         missing = true;
@@ -374,6 +381,7 @@ export class OpenStackPool {
       _id: previous?._id ?? 'os-' + randomBytes(12).toString('hex'),
       deployment: this.c.deployment,
       cloud: option.cloud ?? 'default',
+      provider: client.provider.kind,
       project: client.project,
       scope: client.scope,
       projectedEur: projectedCost(this.c, option),
@@ -392,6 +400,7 @@ export class OpenStackPool {
         ...(previous.history ?? []),
         {
           cloud: previous.cloud,
+          provider: previous.provider,
           scope: previous.scope,
           project: previous.project,
           projectedEur: previous.projectedEur,
@@ -407,7 +416,7 @@ export class OpenStackPool {
         },
       ];
       // Preserve idempotency and the public worker ID. Atomically replace all
-      // bootstrap material and discard the old server ID before calling Nova.
+      // bootstrap material and discard the old server ID before calling the provider.
       const result = await this.hosts.replaceOne(
         { _id: previous._id, state: 'retrying', nonce: previous.nonce },
         h,
@@ -420,15 +429,13 @@ export class OpenStackPool {
     try {
       serverId = await this.provider(h).create(h, secret, option);
     } catch (e) {
-      if (
-        e instanceof ProviderError &&
-        [400, 401, 403, 404, 409, 413, 422, 429].includes(e.status)
-      ) {
-        const regional = [400, 404, 409, 422].includes(e.status);
-        return this.complete(h, 'rejected', e.message, regional);
-      }
+      if (e instanceof LaunchRejected)
+        return this.complete(h, 'rejected', e.message, e.allowFallback);
       // A timeout, broken response or HTTP 5xx can hide a successful POST.
-      this.blocked.set(h._id, 'Awaiting confirmation from Nova');
+      this.blocked.set(
+        h._id,
+        'Awaiting confirmation from ' + this.providerName(h),
+      );
       return h;
     }
     return this.change(h, { serverId, state: 'booting' });
@@ -495,7 +502,7 @@ export class OpenStackPool {
       const server = await this.provider(h).get(h);
       if (server?.status !== 'ACTIVE') throw new ServiceUnavailableException();
       // A failure report can retire only a never-admitted VM with a valid
-      // one-use ticket and a matching Nova identity. Never trust a client ID alone.
+      // one-use ticket and a matching provider identity. Never trust a client ID alone.
       const profile = hostProfile.safeParse(report);
       const image = server.image;
       const expectedImage =
@@ -506,7 +513,7 @@ export class OpenStackPool {
       if (!profile.success || !expectedImage) {
         const reason = expectedImage
           ? failureReason(report)
-          : 'Unexpected Nova worker image';
+          : 'Unexpected ' + this.providerName(h) + ' worker image';
         await this.change(h, { state: 'deleting', reason });
         this.schedule();
         throw new UnprocessableEntityException(reason);
@@ -592,8 +599,8 @@ export class OpenStackPool {
         this.blocked.set(
           id,
           this.overdue(h)
-            ? 'Unknown creation outcome, inspect Nova'
-            : 'Awaiting confirmation from Nova',
+            ? 'Unknown creation outcome, inspect ' + this.providerName(h)
+            : 'Awaiting confirmation from ' + this.providerName(h),
         );
         return;
       }
@@ -632,7 +639,9 @@ export class OpenStackPool {
       // Neither booting nor joining has ever been allowed placement.
       h = await this.change(h, {
         state: 'deleting',
-        reason: overdue ? 'Boot timed out' : 'Nova build failed',
+        reason: overdue
+          ? 'Boot timed out'
+          : this.providerName(h) + ' build failed',
         failedBuild: !overdue,
       });
     }
@@ -780,6 +789,7 @@ export class OpenStackPool {
     return {
       id: h._id,
       cloud: h.cloud ?? 'default',
+      provider: h.provider ?? 'openstack',
       projectedEur: h.projectedEur ?? undefined,
       region: h.region,
       flavorId: h.target?.flavorId,
@@ -789,6 +799,7 @@ export class OpenStackPool {
       fallbackStopped: h.fallbackStopped,
       previousAttempts: history.map((a) => ({
         cloud: a.cloud ?? 'default',
+        provider: a.provider ?? 'openstack',
         projectedEur: a.projectedEur ?? undefined,
         priority: a.priority,
         region: a.region,
@@ -835,6 +846,7 @@ export class OpenStackPool {
           : 'priority',
       priorities: this.options.map((o, i) => ({
         cloud: o.cloud ?? 'default',
+        provider: this.clouds.get(o.cloud).provider.kind,
         projectedEur: projectedCost(this.c, o),
         priority: i + 1,
         region: o.region,

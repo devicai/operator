@@ -64,6 +64,9 @@ it('loads the shipped YAML through the real loader and checks every disk reserva
     OPERATOR_PRIVATE_BIND_ADDRESS: '127.0.0.1',
     OS_PROJECT_ID: 'test',
     OPERATOR_ENROLLMENT_URL: common.enrollmentUrl,
+    FSN1_IMAGE_ID: '9007199254740993',
+    FSN1_NETWORK_ID: '101',
+    FSN1_FIREWALL_ID: '99',
     GRA11_C3_4_ID: randomUUID(),
     GRA11_C3_8_ID: randomUUID(),
   };
@@ -71,6 +74,18 @@ it('loads the shipped YAML through the real loader and checks every disk reserva
     for (const id of ['D2_8', 'IMAGE', 'NETWORK'])
       env[region + '_' + id + '_ID'] = randomUUID();
   jest.replaceProperty(process, 'env', env);
+  const mixed = loadConfig(
+    join(__dirname, '../../../deploy/hetzner/control-plane.example.yml'),
+  );
+  if (mixed.cluster?.role !== 'control-plane' || !mixed.cluster.openstack)
+    throw Error('Expected mixed pool on the control plane');
+  const controller = mixed.cluster.openstack;
+  expect(controller.auto).toBe(false);
+  expect(launchOrder(controller).map((t) => t.region)).toEqual([
+    'fsn1',
+    'GRA11',
+  ]);
+  expect(launchOrder(controller)[0].imageId).toBe(env.FSN1_IMAGE_ID);
   const c = loadConfig(
     join(__dirname, '../../../deploy/openstack/control-plane.example.yml'),
   );
@@ -147,7 +162,7 @@ it('never fills in missing credentials from the primary cloud', () => {
     OPERATOR_OS_RESERVE_USERNAME: 'user',
     OPERATOR_OS_RESERVE_PASSWORD: randomUUID(),
   });
-  expect(accounts.get('reserve').nova).not.toBe(accounts.get().nova);
+  expect(accounts.get('reserve').provider).not.toBe(accounts.get().provider);
   expect(() => accounts.get('unconfigured')).toThrow(/Missing/);
 });
 
@@ -214,4 +229,106 @@ it('requires explicit valid billing data for all cost-ranked options', () => {
   });
   expect(launchOrder(c)[0].flavorId).toBe('small');
   expect(projectedCost(c, targets(c)[0])).toBeUndefined();
+});
+
+const hcloud = { name: 'reserve', provider: 'hcloud', projectId: 'private' };
+const location = {
+  region: 'fsn1',
+  flavorId: 'cx33',
+  imageId: '9007199254740993',
+  networkId: '101',
+  firewallId: '99',
+  capacity: machine.capacity,
+  hourlyEur: 0.04,
+};
+const primary = {
+  ...common,
+  provider: 'hcloud',
+  authUrl: undefined,
+  priorities: [location],
+};
+
+it('accepts a Hetzner-only pool without Keystone, retaining 64-bit resource IDs', () => {
+  const c = openstack.parse(primary);
+  expect(targets(c)).toEqual([location]);
+  const env = { HCLOUD_TOKEN: randomUUID() };
+  expect(new Clouds(c, env).get().provider.kind).toBe('hcloud');
+  expect(
+    () => new Clouds(c, { OPERATOR_HCLOUD_RESERVE_TOKEN: env.HCLOUD_TOKEN }),
+  ).toThrow(/Missing HCLOUD_TOKEN/);
+  expect(
+    () => new Clouds(c, { ...env, OPERATOR_HCLOUD_BIN: 'relative' }),
+  ).toThrow(/absolute/);
+  const two = openstack.parse({ ...primary, clouds: [hcloud] });
+  expect(() => new Clouds(two, env)).toThrow(
+    /Missing OPERATOR_HCLOUD_RESERVE_TOKEN/,
+  );
+  expect(
+    () =>
+      new Clouds(two, {
+        ...env,
+        OPERATOR_HCLOUD_RESERVE_TOKEN: env.HCLOUD_TOKEN,
+      }),
+  ).toThrow(/Repeated/);
+});
+
+it('rejects mixed identities, unsafe IDs and missing network policy before launch', () => {
+  for (const invalid of [
+    { ...common, priorities: [location] },
+    { ...primary, authUrl: common.authUrl },
+    { ...primary, priorities: [machine] },
+    { ...primary, priorities: [{ ...location, firewallId: undefined }] },
+    { ...primary, priorities: [{ ...location, securityGroup: 'qa' }] },
+    { ...primary, priorities: [{ ...location, networkId: machine.networkId }] },
+    { ...primary, clouds: [{ ...hcloud, authUrl: common.authUrl }] },
+    { ...primary, clouds: [{ ...hcloud, token: randomUUID() }] },
+    { ...common, clouds: [hcloud], priorities: [alternate] },
+    { ...common, authUrl: undefined, priorities: [machine] },
+    ...[
+      5,
+      '0',
+      '-1',
+      '01',
+      '1e3',
+      '9223372036854775808',
+      '92233720368547758070',
+    ].map((imageId) => ({
+      ...primary,
+      priorities: [{ ...location, imageId }],
+    })),
+  ])
+    expect(openstack.safeParse(invalid).success).toBe(false);
+});
+
+it('ranks both providers by projected bill, preserving independent credentials and project scopes', () => {
+  const billing = {
+    bootSeconds: 90,
+    minimumSeconds: 3600,
+    incrementSeconds: 3600,
+  };
+  const c = openstack.parse({
+    ...common,
+    clouds: [hcloud],
+    rankByCost: { workSeconds: 900 },
+    priorities: [
+      { ...machine, billing },
+      { ...location, cloud: 'reserve', billing },
+    ],
+  });
+  const env = {
+    OS_USERNAME: 'test',
+    OS_PASSWORD: randomUUID(),
+    OPERATOR_HCLOUD_RESERVE_TOKEN: randomUUID(),
+  };
+  const clouds = new Clouds(c, env);
+  expect(launchOrder(c).map((t) => clouds.get(t.cloud).provider.kind)).toEqual([
+    'hcloud',
+    'openstack',
+  ]);
+  const rotated = new Clouds(c, {
+    ...env,
+    OPERATOR_HCLOUD_RESERVE_TOKEN: randomUUID(),
+  });
+  expect(clouds.get().scope).toEqual(rotated.get().scope);
+  expect(clouds.get('reserve').scope).not.toEqual(rotated.get('reserve').scope);
 });

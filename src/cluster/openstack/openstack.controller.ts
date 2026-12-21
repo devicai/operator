@@ -31,6 +31,7 @@ import { Public } from '../../guards/api-key.guard';
 import { RUNTIME_PROVIDER } from '../../runtime/runtime-provider.interface';
 import { ControllerRuntime } from '../controller';
 import { digest } from './enrollment';
+import { hetznerId } from './settings';
 import { Clouds } from './clouds';
 import { OpenStackPool } from './pool';
 
@@ -38,7 +39,7 @@ const id = z.string().regex(/^os-[a-f0-9]{24}$/);
 const enrollment = z
   .object({
     worker: id,
-    serverId: z.string().uuid(),
+    serverId: z.union([z.string().uuid(), hetznerId]),
     publicKey: z.string().min(1).max(512).optional(),
     profile: z.unknown().optional(),
   })

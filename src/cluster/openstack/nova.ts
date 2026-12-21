@@ -1,4 +1,11 @@
 import { z } from 'zod';
+import {
+  cloudInit,
+  LaunchRejected,
+  MissingRegion,
+  type Machine,
+  type WorkerProvider,
+} from './provider';
 import type { LaunchTarget, OpenStackSettings } from './settings';
 
 const uuid = z.string().uuid();
@@ -27,13 +34,6 @@ const token = z.object({
     }),
   ),
 });
-
-export interface Machine {
-  _id: string;
-  nonce: string;
-  serverId?: string;
-  region: string;
-}
 
 // Never include provider response bodies, user data or headers in errors.
 export class ProviderError extends Error {
@@ -75,22 +75,29 @@ export function identity(env: NodeJS.ProcessEnv, projectId: string) {
   };
 }
 
-export class MissingRegion extends Error {}
+export class Nova implements WorkerProvider {
+  readonly kind = 'openstack';
+  async preflight(target: LaunchTarget) {
+    await this.connect(target.region);
+  }
 
-export class Nova {
   private session?: {
     endpoints: z.infer<typeof token>['catalog'][number]['endpoints'];
     key: string;
     expires: number;
   };
   constructor(
-    private readonly c: OpenStackSettings,
+    private readonly c: Pick<
+      OpenStackSettings,
+      'authUrl' | 'projectId' | 'deployment' | 'enrollmentUrl'
+    >,
     private readonly auth: ReturnType<typeof identity>,
   ) {}
 
   private async authenticate() {
     if (this.session && this.session.expires > Date.now() + 60000)
       return this.session;
+    if (!this.c.authUrl) throw Error('Missing Keystone URL');
     const r = await fetch(this.c.authUrl.replace(/\/$/, '') + '/auth/tokens', {
       method: 'POST',
       redirect: 'error',
@@ -182,36 +189,32 @@ export class Nova {
 
   async create(m: Machine, secret: string, option: LaunchTarget) {
     if (m.region !== option.region) throw Error('Unexpected launch region');
-    // The image contains the bootstrap program and trusts the enrollment endpoint.
-    const path = '/run/operator-enroll.json';
-    const userData =
-      '#cloud-config\n' +
-      JSON.stringify({
-        write_files: [
-          {
-            path,
-            permissions: '0600',
-            content: JSON.stringify({
-              worker: m._id,
-              secret,
-              url: this.c.enrollmentUrl,
-            }),
-          },
-        ],
-        runcmd: [['/usr/local/sbin/operator-enroll', path]],
+    if (!('securityGroup' in option)) throw Error('Expected OpenStack target');
+    const userData = cloudInit(m._id, secret, this.c.enrollmentUrl);
+    try {
+      const data = await this.request(option.region, '/servers', 'POST', {
+        server: {
+          name: m._id,
+          imageRef: option.imageId,
+          flavorRef: option.flavorId,
+          networks: [{ uuid: option.networkId }],
+          security_groups: [{ name: option.securityGroup }],
+          metadata: this.tags(m),
+          user_data: Buffer.from(userData).toString('base64'),
+        },
       });
-    const data = await this.request(option.region, '/servers', 'POST', {
-      server: {
-        name: m._id,
-        imageRef: option.imageId,
-        flavorRef: option.flavorId,
-        networks: [{ uuid: option.networkId }],
-        security_groups: [{ name: option.securityGroup }],
-        metadata: this.tags(m),
-        user_data: Buffer.from(userData).toString('base64'),
-      },
-    });
-    return z.object({ server: z.object({ id: uuid }) }).parse(data).server.id;
+      return z.object({ server: z.object({ id: uuid }) }).parse(data).server.id;
+    } catch (e) {
+      if (
+        e instanceof ProviderError &&
+        [400, 401, 403, 404, 409, 413, 422, 429].includes(e.status)
+      )
+        throw new LaunchRejected(
+          e.message,
+          [400, 404, 409, 422].includes(e.status),
+        );
+      throw e;
+    }
   }
 
   // A timed-out POST may have succeeded. Never retry it or adopt by name alone.
@@ -238,7 +241,7 @@ export class Nova {
       : this.verify(m, server.parse(result?.server));
   }
 
-  async destroy(m: Machine) {
+  async destroy(m: Machine): Promise<'absent' | 'deleting'> {
     if (!(await this.get(m))) return 'absent';
     await this.request(m.region, '/servers/' + m.serverId, 'DELETE');
     return 'deleting';
