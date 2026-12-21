@@ -42,7 +42,9 @@ let launches = 0,
   deletes = 0,
   job;
 const original = global.fetch;
-const multi = process.env.QA_AUTO_RETIRE === '1';
+const native = process.env.QA_HCLOUD === '1';
+const multi = native || process.env.QA_AUTO_RETIRE === '1';
+let hetzner;
 const reserveSecret = unique(),
   reserveToken = unique();
 async function eventually(fn, ms = 20000) {
@@ -60,6 +62,23 @@ async function port() {
   const p = s.address().port;
   await new Promise((resolve) => s.close(resolve));
   return p;
+}
+
+function bootstrapJob(data) {
+  assert(
+    ![
+      secret,
+      reserveSecret,
+      apiKey,
+      admin,
+      token,
+      reserveToken,
+      'PRIVATE KEY',
+    ].some((k) => data.includes(k)),
+  );
+  job = JSON.parse(JSON.parse(data.split('\n')[1]).write_files[0].content);
+  workerId = job.worker;
+  testIds.add(workerId);
 }
 
 async function cloud(url, opts) {
@@ -102,20 +121,7 @@ async function cloud(url, opts) {
     const { server } = JSON.parse(opts.body);
     const id = randomUUID();
     const data = Buffer.from(server.user_data, 'base64').toString();
-    assert(
-      ![
-        secret,
-        reserveSecret,
-        apiKey,
-        admin,
-        token,
-        reserveToken,
-        'PRIVATE KEY',
-      ].some((k) => data.includes(k)),
-    );
-    job = JSON.parse(JSON.parse(data.split('\n')[1]).write_files[0].content);
-    workerId = job.worker;
-    testIds.add(workerId);
+    bootstrapJob(data);
     servers.set(id, {
       id,
       name: server.name,
@@ -219,6 +225,34 @@ async function run() {
     ],
     base,
   );
+  const fixture = require('./hcloud-fixture.cjs');
+  if (native) {
+    const binary = path.join(dir, 'fixture');
+    fixture.build(binary);
+    const id = '9007199254740993';
+    hetzner = await fixture.listen(binary, reserveToken, (req, body) => {
+      const u = new URL(req.url, 'http://localhost');
+      if (req.method === 'POST') {
+        launches++;
+        bootstrapJob(body.user_data);
+        servers.set(id, fixture.server(id, body));
+        return; // lost response
+      }
+      if (u.pathname === '/servers')
+        return [200, { servers: [...servers.values()] }];
+      assert.equal(u.pathname, '/servers/' + id);
+      if (!servers.has(id))
+        return [404, { error: { code: 'not_found', message: 'gone' } }];
+      if (req.method === 'DELETE') {
+        servers.delete(id);
+        deletes++;
+        return [200, { action: { id: 1, status: 'running' } }];
+      }
+      return [200, { server: servers.get(id) }];
+    });
+    process.env.OPERATOR_HCLOUD_BIN = binary;
+    process.env.OPERATOR_HCLOUD_RESERVE_TOKEN = reserveToken;
+  }
   Object.assign(process.env, {
     HOME: dir,
     OS_APPLICATION_CREDENTIAL_ID: unique(),
@@ -277,15 +311,23 @@ async function run() {
           ...(multi
             ? {
                 clouds: [
-                  {
-                    name: 'reserve',
-                    authUrl: 'https://reserve-identity.invalid/v3',
-                    projectId: 'reserve',
-                  },
+                  native
+                    ? fixture.cloud
+                    : {
+                        name: 'reserve',
+                        authUrl: 'https://reserve-identity.invalid/v3',
+                        projectId: 'reserve',
+                      },
                 ],
                 rankByCost: { workSeconds: 3600 },
                 priorities: [
-                  { ...local, cloud: 'reserve', billing },
+                  {
+                    ...(native
+                      ? fixture.offer(local.capacity, local.hourlyEur)
+                      : local),
+                    cloud: 'reserve',
+                    billing,
+                  },
                   {
                     ...local,
                     billing,
@@ -378,9 +420,10 @@ async function run() {
   await eventually(async () => (await current())?.state === 'booting');
   assert.equal(launches, 1);
   console.log(
-    'PASS API authorization, oversize refusal, burst and lost Nova response',
+    'PASS API authorization, oversize refusal, burst and lost provider response',
   );
   const serverId = [...servers.keys()][0];
+  assert.equal((await current()).provider, native ? 'hcloud' : 'openstack');
   assert.equal((await current()).priority, multi ? 2 : 1);
   assert.deepEqual((await current()).capacity, local.capacity);
   assert.equal((await current()).cloud, multi ? 'reserve' : 'default');
@@ -599,6 +642,12 @@ async function run() {
       'PASS cost ceiling, drain during live sandbox, recovery hold and verified removal',
     );
   }
+  if (native) {
+    assert.equal(servers.size, 0);
+    assert.equal(launches, 1);
+    console.log('PASS Hetzner SDK lifecycle with local sandbox and S3 fixture');
+    return;
+  }
   const idem = { ...headers, 'idempotency-key': unique() };
   const [a, b] = await Promise.all([
     api(route + '/workers', {}, 202, idem),
@@ -716,6 +765,7 @@ run()
         docker('image', 'rm', '--no-prune', ref);
     }
     s3?.close();
+    hetzner?.close();
     for (const d of deps)
       if (d.exitCode === null) {
         d.kill();

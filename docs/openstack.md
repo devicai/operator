@@ -2,6 +2,8 @@
 
 This experimental pool belongs to the existing [single control plane](control-plane.md). Static workers keep their identities and local snapshots. OpenStack hosts run the same Docker worker and accept portable S3 restores and new sandboxes. Omitting `cluster.openstack` leaves all provisioning routes and policies disabled.
 
+For a native Hetzner account or a mixed pool, see [Hetzner Cloud workers](hetzner.md). The optional helper runs on the controller. Existing OpenStack installations retain their configuration.
+
 ## Scope of a pool
 
 A pool has one default Keystone account and can use additional OpenStack projects and providers. Each project has its own credentials, token cache and compute catalog. The controller shares worker, start and hourly limits across all targets. Every managed VM still uses Nova. Existing workers enrolled with explicit certificates remain independent of Nova.

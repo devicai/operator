@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a prepared OpenStack host before enrollment and every worker start."""
+"""Check a prepared cloud host before enrollment and every worker start."""
 import json
 import os
 from pathlib import Path
@@ -139,7 +139,7 @@ def main():
     private = directory / "worker.key"
     if private.exists():
         raise ValueError("Refusing to overwrite an existing identity")
-    # Use the OpenStack datasource UUID, never one from an HTTP response.
+    # Use the provider-supplied cloud-init instance ID, never one from an HTTP response.
     server = Path("/var/lib/cloud/data/instance-id").read_text().strip()
     try:
         config, report = check(template)

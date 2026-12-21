@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { WorkerStatus } from '../placement';
 
-// Only trusted, prepared Nova images report host capabilities. The worker
+// Only trusted, prepared worker images report host capabilities. The worker
 // process separately reports its effective runtime and cache over mTLS.
 export const hostProfile = z
   .object({

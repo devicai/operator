@@ -46,15 +46,35 @@ const target = z
   })
   .strict();
 const cloudName = z.string().regex(/^[a-z][a-z0-9_]{0,30}$/);
-const cloud = z
+// Keep native IDs as decimal strings through YAML, RPC, storage and status.
+export const hetznerId = z
+  .string()
+  .regex(/^[1-9][0-9]{0,18}$/)
+  .refine(
+    (value) =>
+      value.length < 19 ||
+      (value.length === 19 && value <= '9223372036854775807'),
+  );
+const account = z
   .object({
     name: cloudName,
+    provider: z.literal('openstack').optional(),
     authUrl: https,
     projectId: label,
   })
   .strict();
 
-const priority = target.extend({
+const cloud = z.union([
+  account,
+  z
+    .object({
+      name: cloudName,
+      provider: z.literal('hcloud'),
+      projectId: label,
+    })
+    .strict(),
+]);
+const novaPriority = target.extend({
   cloud: cloudName.optional(),
   billing: z
     .object({
@@ -66,12 +86,27 @@ const priority = target.extend({
     .strict()
     .optional(),
 });
+const priority = z.union([
+  novaPriority,
+  novaPriority.omit({ securityGroup: true }).extend({
+    imageId: hetznerId,
+    networkId: hetznerId,
+    firewallId: hetznerId,
+    region: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
+    flavorId: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
+  }),
+]);
 export type LaunchTarget = z.infer<typeof priority>;
+
+export function targetProvider(option: LaunchTarget) {
+  return 'firewallId' in option ? 'hcloud' : 'openstack';
+}
 
 const common = z
   .object({
     deployment: label,
-    authUrl: https,
+    provider: z.enum(['openstack', 'hcloud']).optional(),
+    authUrl: https.optional(),
     projectId: label,
     enrollmentUrl: https,
     issuerCert: z.string().refine(isAbsolute),
@@ -93,7 +128,11 @@ const pool = z.union([
     clouds: z.array(cloud).max(32).optional(),
     rankByCost: z.object({ workSeconds: positive }).strict().optional(),
   }),
-  common.extend(target.shape),
+  common.extend({
+    ...target.shape,
+    provider: z.literal('openstack').optional(),
+    authUrl: https,
+  }),
 ]);
 export type OpenStackSettings = z.infer<typeof pool>;
 
@@ -123,7 +162,13 @@ export function targets(c: OpenStackSettings): LaunchTarget[] {
   ];
 }
 
-export function cloudScope(c: { authUrl: string; projectId: string }) {
+export function cloudScope(c: {
+  provider?: string;
+  authUrl?: string;
+  projectId: string;
+}) {
+  if (c.provider === 'hcloud') return JSON.stringify(['hcloud', c.projectId]);
+  if (!c.authUrl) return '';
   return JSON.stringify([
     URL.canParse(c.authUrl)
       ? new URL(c.authUrl).href.replace(/\/$/, '')
@@ -160,17 +205,23 @@ export function launchOrder(c: OpenStackSettings) {
 
 export const openstack = pool.superRefine((c, ctx) => {
   const options = targets(c);
-  const names = new Set(['default']);
+  if (c.provider === 'hcloud' ? c.authUrl !== undefined : !c.authUrl)
+    ctx.addIssue({
+      code: 'custom',
+      path: ['authUrl'],
+      message: 'Only OpenStack requires a Keystone URL',
+    });
+  const names = new Map([['default', c.provider ?? 'openstack']]);
   const identities = new Set([cloudScope(c)]);
   for (const [i, item] of ('clouds' in c ? (c.clouds ?? []) : []).entries()) {
     if (names.has(item.name) || identities.has(cloudScope(item))) {
       ctx.addIssue({
         code: 'custom',
         path: ['clouds', i],
-        message: 'Duplicate cloud name or Keystone project',
+        message: 'Duplicate cloud name or provider project',
       });
     }
-    names.add(item.name);
+    names.set(item.name, item.provider ?? 'openstack');
     identities.add(cloudScope(item));
   }
   const seen = new Set<string>();
@@ -180,7 +231,13 @@ export const openstack = pool.superRefine((c, ctx) => {
       ctx.addIssue({
         code: 'custom',
         path: ['priorities', i, 'cloud'],
-        message: 'Unknown OpenStack cloud',
+        message: 'Unknown cloud',
+      });
+    else if (names.get(name) !== targetProvider(option))
+      ctx.addIssue({
+        code: 'custom',
+        path: ['priorities', i],
+        message: 'Priority IDs must match the cloud provider',
       });
     if (
       'rankByCost' in c &&
@@ -198,7 +255,7 @@ export const openstack = pool.superRefine((c, ctx) => {
       ctx.addIssue({
         code: 'custom',
         path: ['priorities', i, 'flavorId'],
-        message: 'Duplicate OpenStack region and flavorId',
+        message: 'Duplicate region and flavorId on the same cloud',
       });
     seen.add(key);
   }

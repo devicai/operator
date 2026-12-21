@@ -66,7 +66,7 @@ const first = target('GRA11', 'd2-8', 0.04);
 const second = target('SBG5', 'd2-8', 0.04);
 const third = target('GRA11', 'c3-4', 0.05);
 
-function lab(t, responses, overrides = {}) {
+function lab(t, responses, overrides = {}, extraCredentials = {}) {
   const db = client.db(randomUUID());
   const posts = [],
     reads = [],
@@ -75,6 +75,7 @@ function lab(t, responses, overrides = {}) {
   const token = randomUUID();
   const remoteToken = randomUUID();
   const credentials = {
+    ...extraCredentials,
     OS_USERNAME: 'test',
     OS_PASSWORD: randomUUID(),
     OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_ID: randomUUID(),
@@ -498,7 +499,7 @@ test('missing or repointed accounts fail closed before contacting any other clou
     [{ ...reserve, authUrl: 'https://changed.invalid/v3' }],
   ]) {
     const next = restart({ clouds, priorities: [first] });
-    await assert.rejects(next.start(), /Drain|Missing OpenStack cloud/);
+    await assert.rejects(next.start(), /Drain|Missing cloud/);
   }
   assert.deepEqual(calls, [['reserve', 'POST']]);
 });
@@ -607,3 +608,7 @@ test('legacy retries survive a single-project upgrade but cannot cross an unpinn
   assert.equal(current.cloud, 'default');
   assert.equal(posts.length, 2);
 });
+
+// Opt in to the additional Go toolchain and OpenSSL requirements.
+if (process.env.OPERATOR_TEST_HCLOUD === '1')
+  require('./hetzner.cjs')(lab, first);
