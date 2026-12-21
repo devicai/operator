@@ -11,7 +11,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { mongo } = require('mongoose');
 const { OpenStackPool } = require('../../../dist/cluster/openstack/pool');
-const { Nova, identity } = require('../../../dist/cluster/openstack/nova');
+const { Clouds } = require('../../../dist/cluster/openstack/clouds');
 const { openstack } = require('../../../dist/cluster/openstack/settings');
 
 let dir, server, client;
@@ -73,6 +73,14 @@ function lab(t, responses, overrides = {}) {
     deletes = [],
     instances = new Map();
   const token = randomUUID();
+  const remoteToken = randomUUID();
+  const credentials = {
+    OS_USERNAME: 'test',
+    OS_PASSWORD: randomUUID(),
+    OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_ID: randomUUID(),
+    OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_SECRET: randomUUID(),
+  };
+  const calls = [];
   const runtime = {
     workers: () => [],
     prewarmInventory: () => [],
@@ -80,11 +88,28 @@ function lab(t, responses, overrides = {}) {
   };
   t.mock.method(global, 'fetch', async (url, opts) => {
     const u = new URL(url);
-    if (u.host === 'identity.invalid')
+    const remote = u.host.startsWith('reserve-');
+    const cloud = remote ? 'reserve' : 'default';
+    const prefix = remote ? 'reserve-' : '';
+    if (u.host === prefix + 'identity.invalid') {
+      const auth = JSON.parse(opts.body).auth;
+      if (remote) {
+        assert.deepEqual(auth.identity.methods, ['application_credential']);
+        assert.equal(
+          auth.identity.application_credential.secret,
+          credentials.OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_SECRET,
+        );
+      } else {
+        assert.deepEqual(auth.identity.methods, ['password']);
+        assert.equal(
+          auth.identity.password.user.password,
+          credentials.OS_PASSWORD,
+        );
+      }
       return Response.json(
         {
           token: {
-            project: { id: 'test' },
+            project: { id: remote ? 'other' : 'test' },
             expires_at: new Date(Date.now() + 3600000).toISOString(),
             catalog: [
               {
@@ -92,15 +117,18 @@ function lab(t, responses, overrides = {}) {
                 endpoints: ['GRA11', 'SBG5'].map((region) => ({
                   region,
                   interface: 'public',
-                  url: 'https://compute.invalid/' + region,
+                  url: 'https://' + prefix + 'compute.invalid/' + region,
                 })),
               },
             ],
           },
         },
-        { headers: { 'x-subject-token': token } },
+        { headers: { 'x-subject-token': remote ? remoteToken : token } },
       );
-    assert.equal(opts.headers['X-Auth-Token'], token);
+    }
+    assert.equal(u.host, prefix + 'compute.invalid');
+    assert.equal(opts.headers['X-Auth-Token'], remote ? remoteToken : token);
+    calls.push([cloud, opts.method]);
     const [, region, , id] = u.pathname.split('/');
     if (opts.method === 'POST') {
       const { server: s } = JSON.parse(opts.body);
@@ -117,6 +145,7 @@ function lab(t, responses, overrides = {}) {
         return new Response(null, { status: result });
       const uuid = randomUUID();
       instances.set(uuid, {
+        cloud,
         region,
         id: uuid,
         name: s.name,
@@ -135,9 +164,11 @@ function lab(t, responses, overrides = {}) {
     reads.push([region, id]);
     if (id === 'detail')
       return Response.json({
-        servers: [...instances.values()].filter((i) => i.region === region),
+        servers: [...instances.values()].filter(
+          (i) => i.region === region && i.cloud === cloud,
+        ),
       });
-    return s?.region === region
+    return s?.region === region && s.cloud === cloud
       ? Response.json({ server: s })
       : new Response(null, { status: 404 });
   });
@@ -160,16 +191,15 @@ function lab(t, responses, overrides = {}) {
       ...overrides,
       ...changes,
     });
-    const auth = identity(
-      { OS_USERNAME: 'test', OS_PASSWORD: randomUUID() },
-      c.projectId,
-    );
-    const pool = new OpenStackPool(c, db, runtime, new Nova(c, auth));
+    const pool = new OpenStackPool(c, db, runtime, new Clouds(c, credentials));
     pools.push(pool);
     return pool;
   }
   return {
     pool: restart(),
+    db,
+    calls,
+    credentials,
     restart,
     runtime,
     instances,
@@ -393,4 +423,187 @@ test('a pending automatic retry stops when capacity has become available', async
     'Capacity already available',
   );
   assert.equal(posts.length, 1);
+});
+
+const reserve = {
+  name: 'reserve',
+  authUrl: 'https://reserve-identity.invalid/v3',
+  projectId: 'other',
+};
+const remote = { ...first, cloud: 'reserve', imageId: randomUUID() };
+const both = { clouds: [reserve], priorities: [first, remote] };
+
+test('cross-cloud fallback pins the original provider for a lost POST and cleanup after restart', async (t) => {
+  const { pool, restart, calls, posts, instances, db, credentials } = lab(
+    t,
+    [409, 'lost'],
+    both,
+  );
+  const key = randomUUID();
+  const firstTry = await pool.create(key);
+  assert.equal(firstTry.state, 'retrying');
+  await pool.reconcile();
+  const secondTry = await pool.create(key);
+  assert.equal(secondTry.state, 'requested');
+  assert.equal(secondTry.id, firstTry.id);
+  assert.equal(secondTry.cloud, 'reserve');
+  assert.equal(secondTry.previousAttempts[0].cloud, 'default');
+  assert.equal(posts[1].imageRef, remote.imageId);
+  assert.notEqual(posts[0].ticket, posts[1].ticket);
+  await pool.stop();
+
+  // Remove the attempted target, keeping only the credentials for cleanup.
+  const resumed = restart({ priorities: [first] });
+  await resumed.reconcile();
+  const vm = [...instances.values()][0];
+  const worker = await resumed.create(key);
+  assert.equal(worker.serverId, vm.id);
+  assert.equal(worker.state, 'booting');
+  vm.status = 'ERROR';
+  await resumed.reconcile();
+  assert.equal((await resumed.create(key)).state, 'deleting');
+  instances.delete(vm.id);
+  await resumed.reconcile();
+  assert.equal((await resumed.create(key)).state, 'removed');
+  assert.deepEqual(calls.slice(0, 2), [
+    ['default', 'POST'],
+    ['reserve', 'POST'],
+  ]);
+  assert.ok(calls.slice(2).every(([name]) => name === 'reserve'));
+  assert.ok(calls.some(([, method]) => method === 'DELETE'));
+  assert.equal(posts.length, 2);
+  const saved = await db.collection('operator_openstack_workers').findOne({});
+  assert.equal(saved.project, 'other');
+  assert.equal(saved.history[0].project, 'test');
+  const persisted = JSON.stringify([saved, await resumed.status()]);
+  for (const secret of [
+    credentials.OS_PASSWORD,
+    credentials.OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_SECRET,
+    posts[0].ticket,
+    posts[1].ticket,
+  ])
+    assert.equal(persisted.includes(secret), false);
+});
+
+test('missing or repointed accounts fail closed before contacting any other cloud', async (t) => {
+  const { pool, restart, calls } = lab(t, ['ACTIVE'], {
+    ...both,
+    priorities: [remote, first],
+  });
+  await pool.create(randomUUID());
+  await pool.stop();
+  for (const clouds of [
+    [],
+    [{ ...reserve, projectId: 'changed' }],
+    [{ ...reserve, authUrl: 'https://changed.invalid/v3' }],
+  ]) {
+    const next = restart({ clouds, priorities: [first] });
+    await assert.rejects(next.start(), /Drain|Missing OpenStack cloud/);
+  }
+  assert.deepEqual(calls, [['reserve', 'POST']]);
+});
+
+test('lost response without a matching server never falls through to another account', async (t) => {
+  const { pool, calls, instances } = lab(t, ['lost'], both);
+  const key = randomUUID();
+  await pool.create(key);
+  instances.clear();
+  await pool.reconcile();
+  await pool.reconcile();
+  assert.equal((await pool.create(key)).state, 'requested');
+  assert.deepEqual(calls, [
+    ['default', 'POST'],
+    ['default', 'GET'],
+    ['default', 'GET'],
+  ]);
+});
+
+test('hourly and launch limits are shared across accounts', async (t) => {
+  const { pool, posts } = lab(t, [409, 'ACTIVE'], {
+    ...both,
+    maxHourlyEur: 0.06,
+    maxStartsPerHour: 3,
+  });
+  await pool.create(randomUUID());
+  await pool.reconcile();
+  assert.equal((await pool.status()).hourlyEur, first.hourlyEur);
+  await assert.rejects(pool.create(randomUUID()), /spend limit/);
+  assert.equal(posts.length, 2);
+});
+
+test('an unsuccessful POST uses a start even if the next target is in another cloud', async (t) => {
+  const { pool, posts } = lab(t, [409], { ...both, maxStartsPerHour: 1 });
+  const key = randomUUID();
+  await pool.create(key);
+  await pool.reconcile();
+  assert.equal(
+    (await pool.create(key)).fallbackStopped,
+    'Hourly launch limit reached',
+  );
+  assert.equal(posts.length, 1);
+});
+
+test('ranked automatic fallback compares billable time, preserves the spend cap and freezes quotes', async (t) => {
+  const billing = { bootSeconds: 30, minimumSeconds: 60, incrementSeconds: 1 };
+  const { pool, posts, restart } = lab(t, [409, 'ACTIVE'], {
+    ...both,
+    auto: true,
+    minWorkers: 1,
+    maxWorkers: 1,
+    maxHourlyEur: 0.06,
+    rankByCost: { workSeconds: 3600 },
+    priorities: [
+      { ...first, billing: { ...billing, incrementSeconds: 3600 } },
+      { ...remote, hourlyEur: 0.05, billing },
+    ],
+  });
+  await pool.reconcile();
+  assert.equal(posts[0].imageRef, remote.imageId);
+  await pool.reconcile();
+  const { workers, priorities, selection } = await pool.status();
+  assert.equal(selection, 'lowest-estimated-cost');
+  assert.deepEqual(
+    priorities.map((p) => p.cloud),
+    ['reserve', 'default'],
+  );
+  assert.equal(workers[0].previousAttempts[0].cloud, 'reserve');
+  assert.equal(workers[0].cloud, 'default');
+  assert.equal(workers[0].projectedEur, 0.08);
+  assert.equal(posts.length, 2);
+  await pool.stop();
+  assert.equal(
+    (await restart({ rankByCost: { workSeconds: 120 } }).status()).workers[0]
+      .projectedEur,
+    0.08,
+  );
+});
+
+test('legacy retries survive a single-project upgrade but cannot cross an unpinned account boundary', async (t) => {
+  const { pool, db, restart, posts } = lab(t, [409, 'ACTIVE']);
+  const key = randomUUID();
+  const worker = await pool.create(key);
+  await pool.stop();
+  const collection = db.collection('operator_openstack_workers');
+  const oldPolicy = require('node:crypto')
+    .createHash('sha256')
+    .update(JSON.stringify(pool.c.priorities))
+    .digest('hex');
+  await collection.updateOne(
+    { _id: worker.id },
+    {
+      $unset: { cloud: '', scope: '', projectedEur: '' },
+      $set: { policy: oldPolicy },
+    },
+  );
+  const changed = restart(both);
+  await assert.rejects(changed.start(), /Drain/);
+  assert.equal(posts.length, 1);
+  const resumed = restart();
+  await resumed.reconcile();
+  const current = await resumed.create(key);
+  assert.equal(current.id, worker.id);
+  assert.equal(current.state, 'booting');
+  assert.equal(current.region, second.region);
+  assert.equal(current.cloud, 'default');
+  assert.equal(posts.length, 2);
 });

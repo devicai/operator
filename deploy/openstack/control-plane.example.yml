@@ -52,7 +52,8 @@ cluster:
     minimumLifetimeSeconds: 900
     cooldownSeconds: 300
 
-    # First eligible entry wins. Move a whole entry to change its priority.
+    # First eligible entry wins by default. See docs/openstack.md for
+    # optional clouds and rankByCost with explicit per-target billing.
     # Rates and usable capacity are examples. Check regional IDs, image
     # minimum disk size and access to the controller in every region.
     priorities:

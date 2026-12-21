@@ -4,7 +4,7 @@ This experimental pool belongs to the existing [single control plane](control-pl
 
 ## Scope of a pool
 
-One pool uses one Keystone identity endpoint, one project and one set of credentials. Ordered priorities choose a region and flavor within that project. Every new worker is provisioned through Nova. Cross-provider selection and native cloud APIs are outside this adapter. Existing workers enrolled with explicit certificates remain independent of Nova.
+A pool has one default Keystone account and can use additional OpenStack projects and providers. Each project has its own credentials, token cache and compute catalog. The controller shares worker, start and hourly limits across all targets. Every managed VM still uses Nova. Existing workers enrolled with explicit certificates remain independent of Nova.
 
 ## Prepare a worker image
 
@@ -93,12 +93,61 @@ Manual machines remain until drained. An HTTP 202 response acknowledges the oper
 
 Copy [control-plane.example.yml](../deploy/openstack/control-plane.example.yml) to the controller's `config.yml` or copy its `cluster.openstack` block into an existing controller configuration. Set the environment variables for the project, credentials, networks, images, API, database, Redis, S3 and private endpoints. Keep `auto: false` for manual provisioning. Set `auto: true` to allow billable demand-driven launches.
 
-The first eligible entry in `cluster.openstack.priorities` wins. Moving an entry changes the order for new launches after a controller restart. Price only affects eligibility. The example tries D2-8 in GRA11, SBG5 and RBX-A, then C3-4 and C3-8 in GRA11. Remove any region without a prepared image, connectivity or permission to process the workload. Check regional availability and rates before use.
+By default the first eligible entry in `cluster.openstack.priorities` wins. Moving an entry changes the order for new launches after a controller restart. Enable `rankByCost` to sort eligible machines by their projected bill. The example tries D2-8 in GRA11, SBG5 and RBX-A, then C3-4 and C3-8 in GRA11. Remove any region without a prepared image, connectivity or permission to process the workload. Check regional availability and rates before use.
 
-- Use 1–100 distinct combinations of `region` and `flavorId`. Each entry includes its own image UUID, network UUID, security group, usable capacity and hourly rate. The optional `flavorName` is a display label. Nova receives `flavorId`. Check the image's minimum disk requirement against each flavor.
+- Use 1–100 distinct combinations of `cloud`, `region` and `flavorId`. Each entry includes its own image UUID, network UUID, security group, usable capacity and hourly rate. The optional `flavorName` is a display label. Nova receives `flavorId`. Check the image's minimum disk requirement against each flavor.
 - The previous single-machine YAML still works. Use either the flat machine fields or the list. Drain active workers created by a pre-priorities controller before switching to a list. They lack a stored machine profile. New records keep their chosen region, image, capacity and rate even across configuration changes. A changed list stops pending retries of the previous policy.
 - Existing sessions, static pins and ready workers retain normal placement precedence. For a new VM, Operator skips options that cannot fit the demand or remaining budget, or whose region has no public compute endpoint in the authenticated catalog. Skips consume no starts. The controller reserves budget for the remaining minimum at the cheapest configured rate.
 - Each Nova create attempt counts toward the deployment's rolling `maxStartsPerHour`, including rejected and failed builds. Leave enough starts to reach the last choice. `maxWorkers` and `maxHourlyEur` apply across all regions. Time spent booting and waiting for removal counts in the estimate.
+
+### Use a second OpenStack project
+
+Keep the root `authUrl`, `projectId` and `OS_*` environment variables for the default account. Merge the following fields into `cluster.openstack` in the [example](../deploy/openstack/control-plane.example.yml), replacing the example priorities. Treat the numbers as test inputs. Both networks must reach the same private enrollment endpoint and controller. Check data residency and image trust for every project before allowing cross-cloud placement.
+
+```yaml
+clouds:
+  - name: reserve
+    authUrl: "${RESERVE_AUTH_URL}"
+    projectId: "${RESERVE_PROJECT_ID}"
+minimumLifetimeSeconds: 3600
+cooldownSeconds: 300
+rankByCost:
+  workSeconds: 3600
+priorities:
+  - region: GRA11
+    flavorId: "${GRA11_C3_4_ID}"
+    imageId: "${GRA11_IMAGE_ID}"
+    networkId: "${GRA11_NETWORK_ID}"
+    securityGroup: operator-workers
+    capacity: { cpus: 2, memoryMib: 3072, diskMib: 16384, slots: 2 }
+    hourlyEur: 0.04
+    billing: { bootSeconds: 60, minimumSeconds: 3600, incrementSeconds: 3600 }
+  - cloud: reserve
+    region: "${RESERVE_REGION}"
+    flavorId: "${RESERVE_FLAVOR_ID}"
+    imageId: "${RESERVE_IMAGE_ID}"
+    networkId: "${RESERVE_NETWORK_ID}"
+    securityGroup: operator-workers
+    capacity: { cpus: 2, memoryMib: 3072, diskMib: 16384, slots: 2 }
+    hourlyEur: 0.05
+    billing: { bootSeconds: 60, minimumSeconds: 60, incrementSeconds: 60, fixedEur: 0.002 }
+```
+
+Omit `cloud` to select `default`. Use a unique lowercase name beginning with a letter, followed by up to 30 lowercase letters, digits or underscores. The controller reads the corresponding uppercased prefix. For `reserve`, set `OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_ID` and `OPERATOR_OS_RESERVE_APPLICATION_CREDENTIAL_SECRET`, or `OPERATOR_OS_RESERVE_USERNAME`, `OPERATOR_OS_RESERVE_PASSWORD` and optionally `OPERATOR_OS_RESERVE_USER_DOMAIN_NAME`. An incomplete account fails startup. The controller never fills gaps with default credentials.
+
+Drain legacy workers without a stored cloud identity before adding another account. For new workers, each attempt records the cloud name, project, a fingerprint of the Keystone URL and project, the regional target and the server ID when known. Credentials may rotate within that project. Remove launch targets first and keep their account definitions until all associated machines are retired. If a cloud disappears or its identity changes, restore its original mapping before restarting. A changed target list stops pending retries. Drain all named accounts before rolling back to a controller that only supports the default project.
+
+### Compare estimated cost
+
+`rankByCost.workSeconds` is the useful work expected on one new VM. Omit `rankByCost` to preserve YAML priority. When enabled, each target needs `billing.bootSeconds`, `minimumSeconds` and `incrementSeconds`. The latter two describe the provider's minimum and billing interval. The per-launch `fixedEur` defaults to zero. This boot estimate is independent of the pool's boot timeout.
+
+1. Add estimated boot time to the larger of the minimum lifetime and useful time plus cooldown. Cooldown can overlap the minimum lifetime.
+2. Apply the billing minimum, round up to a whole billing interval, multiply billed hours by `hourlyEur` and add `fixedEur`. Equal estimates retain YAML order.
+3. Keep the existing capacity checks, shared gross hourly budget and launch limits. The hourly budget limits running rates. It cannot cap the final invoice or one-time charges.
+
+For the example above, both machines run for an estimated 66 minutes. The default project bills two hours at €0.04, giving €0.08. The reserve project bills 66 minutes at €0.05 per hour plus €0.002, giving €0.057. The reserve machine wins if eligible.
+
+The administrative status endpoint exposes `selection`, effective priorities, `cloud` and the per-attempt `projectedEur` when ranking is enabled. The existing `estimatedEur` remains an elapsed-time meter. The controller uses configured prices. It does not retrieve spot prices, account credits or transfer charges. Update the YAML and restart to apply revised prices. A manual worker can outlive the projection until an explicit drain.
 
 ### When a launch fails
 
@@ -106,10 +155,10 @@ The first eligible entry in `cluster.openstack.priorities` wins. Moving an entry
 | --- | --- |
 | Nova rejects creation with HTTP 400, 404, 409 or 422 | Try the next eligible entry at reconciliation. |
 | Verified Nova server reaches `ERROR` before enrollment | Check ownership, request deletion and wait for confirmed absence before retrying. |
-| Timeout or lost POST response, invalid response or provider 5xx | Hold the reservation and look for the matching server in its original region. No second POST while the outcome is uncertain. |
+| Timeout or lost POST response, invalid response or provider 5xx | Hold the reservation and look for the matching server in its original cloud, project and region. No second POST while the outcome is uncertain. |
 | HTTP 401, 403, 413 or 429, failed host checks, unexpected image or boot deadline exceeded | Stop this launch. Clean up verified unadmitted VMs. Check configuration and limits before requesting another launch. |
 
-Poll `GET /cluster/openstack` with both administrative headers. During `retrying`, the worker keeps its ID and idempotency key. Each attempt gets a new nonce and one-use enrollment ticket. The controller rechecks limits and outstanding demand before proceeding. The response includes the ordered `priorities`, each worker's one-based `priority`, region, flavor, capacity, `previousAttempts` and any `fallbackStopped` reason. Top-level `region` and `hourlyEurPerFullSlot` refer to the first configured option for compatibility. Use the per-worker fields for actual selections. Allow for several sequential builds when setting client and wake-up deadlines.
+Poll `GET /cluster/openstack` with both administrative headers. During `retrying`, the worker keeps its ID and idempotency key. Each attempt gets a new nonce and one-use enrollment ticket. The controller rechecks limits and outstanding demand before proceeding. The response includes the ordered `priorities`, each worker's one-based `priority`, region, flavor, capacity, `previousAttempts` and any `fallbackStopped` reason. Top-level `region` and `hourlyEurPerFullSlot` refer to the first option in effective order. Use the per-worker fields for actual selections. Allow for several sequential builds when setting client and wake-up deadlines.
 
 ## Automatic mode
 
@@ -125,7 +174,7 @@ Set `auto: true` to respond to demand. `minWorkers` counts ready managed workers
 - During boot, the controller checks Nova for asynchronous build failures. A verified `ERROR` before enrollment triggers cleanup with reason `Nova build failed`. A missing server or an API error alone cannot trigger early cleanup. The failed attempt still counts toward `maxStartsPerHour`.
 - A host that missed the boot deadline before admission can be removed without a worker acknowledgment. Every deletion requires matching Nova identity and metadata. The host counts against limits until Nova confirms absence. Automatic scale-in applies only to automatically created workers. Drain manually before disabling the pool, changing profile or replacing the controller database.
 
-The configured EUR rates are estimates. Status meters elapsed time from request through confirmed removal, including boot and cooldown. `hourlyEurPerFullSlot` divides the configured hourly rate by slots at full occupancy. Include any fixed IP and storage costs in the configured rate. Billing granularity, data transfer, provider discounts and S3 requests are outside these estimates. This version creates ordinary Nova servers using the configured regional priorities. It does not bid for spot capacity or handle provider eviction notifications.
+The configured EUR rates are estimates. Status meters elapsed time from request through confirmed removal, including boot and cooldown. `hourlyEurPerFullSlot` divides the configured hourly rate by slots at full occupancy. Include any fixed IP and storage costs in the configured rate. The elapsed-time meter excludes billing increments, transfer, discounts and S3 requests. This version creates ordinary Nova servers using the configured regional priorities. It does not bid for spot capacity or handle provider eviction notifications.
 
 ## Verify locally
 
@@ -139,4 +188,4 @@ node test/integration/cluster/openstack.cjs
 QA_AUTO_RETIRE=1 node test/integration/cluster/openstack.cjs
 ```
 
-The tests use the real API, TLS worker, Docker sandbox, Redis and MongoDB. They emulate Keystone, Nova, S3 and the host probes. The local test worker checks that Operator requested Sysbox and runs containers with local `runc`. The priority tests use a temporary MongoDB to check regional routing, deletion barriers, controller restarts, ambiguity and limits. The Docker runs exercise the flat configuration with manual retirement and the priority list with automatic retirement. Before production, verify the prepared image, actual Sysbox behavior, project permissions, network rules, cloud-init, a portable restore and billed deletion on a single isolated host.
+The tests use the real API, TLS worker, Docker sandbox, Redis and MongoDB. They emulate Keystone, Nova, S3 and the host probes. The local test worker checks that Operator requested Sysbox and runs containers with local `runc`. The priority tests use a temporary MongoDB to check regional routing, deletion barriers, controller restarts, ambiguity and limits. The Docker runs exercise the flat configuration with manual retirement and two simulated Keystone accounts with cost ranking and automatic retirement. Before production, verify the prepared image, actual Sysbox behavior, project permissions, network rules, cloud-init, a portable restore and billed deletion on a single isolated host.

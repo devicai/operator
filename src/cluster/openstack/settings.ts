@@ -45,7 +45,28 @@ const target = z
     hourlyEur: rate,
   })
   .strict();
-export type LaunchTarget = z.infer<typeof target>;
+const cloudName = z.string().regex(/^[a-z][a-z0-9_]{0,30}$/);
+const cloud = z
+  .object({
+    name: cloudName,
+    authUrl: https,
+    projectId: label,
+  })
+  .strict();
+
+const priority = target.extend({
+  cloud: cloudName.optional(),
+  billing: z
+    .object({
+      bootSeconds: z.number().int().min(0).max(2147483647),
+      minimumSeconds: z.number().int().min(0).max(2147483647),
+      incrementSeconds: positive,
+      fixedEur: z.number().finite().nonnegative().default(0),
+    })
+    .strict()
+    .optional(),
+});
+export type LaunchTarget = z.infer<typeof priority>;
 
 const common = z
   .object({
@@ -67,7 +88,11 @@ const common = z
   .strict();
 
 const pool = z.union([
-  common.extend({ priorities: z.array(target).min(1).max(100) }),
+  common.extend({
+    priorities: z.array(priority).min(1).max(100),
+    clouds: z.array(cloud).max(32).optional(),
+    rankByCost: z.object({ workSeconds: positive }).strict().optional(),
+  }),
   common.extend(target.shape),
 ]);
 export type OpenStackSettings = z.infer<typeof pool>;
@@ -98,11 +123,77 @@ export function targets(c: OpenStackSettings): LaunchTarget[] {
   ];
 }
 
+export function cloudScope(c: { authUrl: string; projectId: string }) {
+  return JSON.stringify([
+    URL.canParse(c.authUrl)
+      ? new URL(c.authUrl).href.replace(/\/$/, '')
+      : c.authUrl,
+    c.projectId,
+  ]);
+}
+
+// The lifetime floor starts at join. Idle cooldown can overlap that floor.
+export function projectedCost(c: OpenStackSettings, option: LaunchTarget) {
+  if (!('rankByCost' in c) || !c.rankByCost || !option.billing)
+    return undefined;
+  const { bootSeconds, minimumSeconds, incrementSeconds, fixedEur } =
+    option.billing;
+  const lifetime =
+    bootSeconds +
+    Math.max(
+      c.minimumLifetimeSeconds,
+      c.rankByCost.workSeconds + c.cooldownSeconds,
+    );
+  const seconds =
+    Math.ceil(Math.max(minimumSeconds, lifetime) / incrementSeconds) *
+    incrementSeconds;
+  return (seconds / 3600) * option.hourlyEur + fixedEur;
+}
+
+// Keep validation paths and the caller's YAML in declaration order. Sort a copy
+// once so a retry can resume at the next effective priority after a restart.
+export function launchOrder(c: OpenStackSettings) {
+  const list = targets(c);
+  if (!('rankByCost' in c) || !c.rankByCost) return list;
+  return [...list].sort((a, b) => projectedCost(c, a)! - projectedCost(c, b)!);
+}
+
 export const openstack = pool.superRefine((c, ctx) => {
   const options = targets(c);
+  const names = new Set(['default']);
+  const identities = new Set([cloudScope(c)]);
+  for (const [i, item] of ('clouds' in c ? (c.clouds ?? []) : []).entries()) {
+    if (names.has(item.name) || identities.has(cloudScope(item))) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['clouds', i],
+        message: 'Duplicate cloud name or Keystone project',
+      });
+    }
+    names.add(item.name);
+    identities.add(cloudScope(item));
+  }
   const seen = new Set<string>();
   for (const [i, option] of options.entries()) {
-    const key = option.region + '/' + option.flavorId;
+    const name = option.cloud ?? 'default';
+    if (!names.has(name))
+      ctx.addIssue({
+        code: 'custom',
+        path: ['priorities', i, 'cloud'],
+        message: 'Unknown OpenStack cloud',
+      });
+    if (
+      'rankByCost' in c &&
+      c.rankByCost &&
+      (!option.billing || !Number.isFinite(projectedCost(c, option)))
+    )
+      ctx.addIssue({
+        code: 'custom',
+        path: ['priorities', i, 'billing'],
+        message:
+          'Cost ranking requires a finite estimate and billing inputs for every priority',
+      });
+    const key = [name, option.region, option.flavorId].join('/');
     if (seen.has(key))
       ctx.addIssue({
         code: 'custom',

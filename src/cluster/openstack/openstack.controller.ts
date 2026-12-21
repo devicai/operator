@@ -31,7 +31,7 @@ import { Public } from '../../guards/api-key.guard';
 import { RUNTIME_PROVIDER } from '../../runtime/runtime-provider.interface';
 import { ControllerRuntime } from '../controller';
 import { digest } from './enrollment';
-import { identity, Nova } from './nova';
+import { Clouds } from './clouds';
 import { OpenStackPool } from './pool';
 
 const id = z.string().regex(/^os-[a-f0-9]{24}$/);
@@ -81,8 +81,8 @@ export class OpenStackController {
         .includes(issuer.toString().trim())
     )
       throw Error('Include the worker issuer in the controller CA bundle');
-    const nova = new Nova(c, identity(process.env, c.projectId));
-    this.pool = new OpenStackPool(c, this.connection.db!, this.runtime, nova);
+    const clouds = new Clouds(c, process.env);
+    this.pool = new OpenStackPool(c, this.connection.db!, this.runtime, clouds);
     await this.pool.start();
   }
 
