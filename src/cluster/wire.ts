@@ -45,6 +45,10 @@ export function reply(stream: ServerHttp2Stream, value: unknown = null) {
   stream.end(b);
 }
 
+const workerTimeoutMs = 300_000;
+const extractionMs = 180_000;
+const maxDirectMs = 420_000;
+
 export class Link {
   constructor(readonly session: ClientHttp2Session) {}
   private async send(
@@ -76,9 +80,27 @@ export class Link {
     if (onCacheMiss) stream.once('headers', (h) => {
       if (h[':status'] === 103 && h['operator-cache'] === 'miss') onCacheMiss();
     });
-    stream.setTimeout(op === 'status' ? 4500 : 300000, () =>
-      stream.destroy(new Error('Worker timeout')),
-    );
+    const expire = () => stream.destroy(new Error('Worker timeout'));
+    stream.setTimeout(op === 'status' ? 4500 : workerTimeoutMs, expire);
+    if (op === 'direct-prefetch' || op === 'direct-restore') {
+      // The stream idle timer alone can be reset by traffic. Bound the entire
+      // RPC, including its body, even if a peer keeps sending progress.
+      const sent = performance.now();
+      let deadline = setTimeout(expire, workerTimeoutMs);
+      stream.once('close', () => clearTimeout(deadline));
+      stream.once('headers', (h) => {
+        if (h[':status'] !== 102 || h['operator-restore'] !== 'verified' ||
+            stream.destroyed || stream.closed) return;
+        const elapsed = performance.now() - sent;
+        if (elapsed >= workerTimeoutMs) return expire();
+        // Keep the original deadline for fast reads and older workers.
+        if (elapsed + extractionMs <= workerTimeoutMs) return;
+        const left = Math.min(extractionMs, Math.ceil(maxDirectMs - elapsed));
+        clearTimeout(deadline);
+        deadline = setTimeout(expire, left);
+        stream.setTimeout(left);
+      });
+    }
     const response = new Promise<ClientHttp2Stream>((resolve, reject) => {
       stream.once('response', (h) => {
         if (h[':status'] !== 200) {

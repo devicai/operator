@@ -45,6 +45,7 @@ export class RemoteBox implements RuntimeSandbox {
   }
   async detach() {
     await this.link.rpc('detach', { name: this.name });
+    await this.refresh?.();
   }
   async readFile(path: string) {
     const source = await this.link.receive('download', {

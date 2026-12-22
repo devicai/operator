@@ -26,7 +26,7 @@ const body = { name: 'box', url, target: { command: 'tar' } };
 const current = async () => true;
 const session = {};
 function stream() {
-  return Object.assign(new EventEmitter(), { session }) as any;
+  return Object.assign(new EventEmitter(), { session, additionalHeaders: jest.fn() }) as any;
 }
 function respond(statusCode = 200, bytes = payload, headers = {}) {
   (get as jest.Mock).mockImplementationOnce((_url, _opts, cb) => {
@@ -120,6 +120,7 @@ it('copies a verified non-root gzip archive without passing the grant to the con
   expect(box.copyFromHost).toHaveBeenCalledWith(
     expect.not.stringContaining('temporary'),
     '/tmp/data',
+    expect.any(AbortSignal),
   );
 });
 it.each([
@@ -279,8 +280,10 @@ describe('downloads during container creation', () => {
       );
       return Object.assign(new EventEmitter(), { setTimeout: jest.fn() });
     });
-    const inFlight = manager.prefetch(fetch, stream());
+    const rpc = stream();
+    const inFlight = manager.prefetch(fetch, rpc);
     await issued;
+    expect(rpc.additionalHeaders).not.toHaveBeenCalled();
     expect(manager.reservedBytes).toEqual(payload.length);
     expect(box.extractArchive).not.toHaveBeenCalled();
     expect(apply).toThrow();
@@ -307,6 +310,11 @@ describe('downloads during container creation', () => {
       overlapMs: expect.any(Number),
     });
     expect(box.extractArchive).toHaveBeenCalledTimes(1);
+    expect(rpc.additionalHeaders).toHaveBeenCalledTimes(1);
+    expect(rpc.additionalHeaders).toHaveBeenCalledWith({
+      ':status': 102,
+      'operator-restore': 'verified',
+    });
     expect(get).toHaveBeenCalledTimes(1);
   });
 
@@ -330,9 +338,11 @@ describe('downloads during container creation', () => {
     attach();
     apply();
     respond(200, Buffer.from('test Body'));
-    await expect(manager.prefetch(fetch, stream())).rejects.toThrow(
+    const rpc = stream();
+    await expect(manager.prefetch(fetch, rpc)).rejects.toThrow(
       'Direct snapshot restore failed',
     );
+    expect(rpc.additionalHeaders).not.toHaveBeenCalled();
     expect(box.extractArchive).not.toHaveBeenCalled();
   });
 
@@ -364,4 +374,20 @@ describe('downloads during container creation', () => {
     expect(attach).toThrow();
     expect(get).not.toHaveBeenCalled();
   });
+});
+
+it('cancels the extraction on disconnect after successful verification', async () => {
+  const rpc = stream();
+  respond();
+  const cancelled = jest.fn();
+  box.extractArchive.mockImplementationOnce(async (_cmd: string, _file: string, _transform: unknown, signal: AbortSignal) => {
+    signal.addEventListener('abort', cancelled);
+    rpc.emit('close');
+    signal.throwIfAborted();
+  });
+  await expect(manager.restore(body, 'container', rpc, box, current)).rejects.toThrow(
+    'Direct snapshot restore failed',
+  );
+  expect(rpc.additionalHeaders).toHaveBeenCalledTimes(1);
+  expect(cancelled).toHaveBeenCalledTimes(1);
 });

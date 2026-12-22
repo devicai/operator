@@ -41,7 +41,7 @@ interface Peer {
   link: Link;
   last: number;
   status?: WorkerStatus;
-  busy: boolean;
+  polling?: Promise<void>;
 }
 export class ControllerRuntime implements RuntimeProvider {
   private readonly managed = new Map<
@@ -168,7 +168,6 @@ export class ControllerRuntime implements RuntimeProvider {
     const peer: Peer = {
       link: new Link(session),
       last: Date.now(),
-      busy: false,
       latency: new LaunchLatency(),
     };
     this.peers.set(id, peer);
@@ -181,13 +180,22 @@ export class ControllerRuntime implements RuntimeProvider {
     });
     void this.poll(id, peer);
   }
-  private async poll(id: string, p: Peer) {
+  private async refresh(id: string, p: Peer) {
+    // A heartbeat started before a lifecycle change can still describe the
+    // old allocation. Wait for it, then read the worker again before returning.
+    if (p.polling) await p.polling;
+    if (this.peers.get(id) === p) await this.poll(id, p);
+  }
+  private poll(id: string, p: Peer) {
+    return p.polling ??= this.readStatus(id, p).finally(() => {
+      p.polling = undefined;
+    });
+  }
+  private async readStatus(id: string, p: Peer) {
     if (Date.now() - p.last > 10000) {
       p.link.session.destroy();
       return;
     }
-    if (p.busy) return;
-    p.busy = true;
     try {
       const status = await p.link.rpc<WorkerStatus>('status');
       const managed = this.managed.get(id);
@@ -237,8 +245,6 @@ export class ControllerRuntime implements RuntimeProvider {
       }
     } catch {
       p.link.session.destroy();
-    } finally {
-      p.busy = false;
     }
   }
   private peer(pin: Pin) {
@@ -428,7 +434,7 @@ export class ControllerRuntime implements RuntimeProvider {
       );
       const elapsed = performance.now() - started;
       if (this.peer(pin) !== peer) throw new Unavailable();
-      await this.poll(pin.workerId, peer);
+      await this.refresh(pin.workerId, peer);
       if (response?.mode && !key) throw new Unavailable();
       if (restore) {
         if (modern) {
@@ -447,7 +453,7 @@ export class ControllerRuntime implements RuntimeProvider {
       }
       if (!restore && r.portable) this.onPortableStart?.(r.need);
       const box = new RemoteBox(peer.link, cfg.name, response?.mode, () =>
-        this.poll(pin.workerId, peer),
+        this.refresh(pin.workerId, peer),
       );
       if (directObject && response?.mode !== 'hit') {
         // A final miss is also authoritative if no informational header arrived.
@@ -485,15 +491,19 @@ export class ControllerRuntime implements RuntimeProvider {
   };
 
   async get(name: string) {
-    const link = this.link(name);
+    const pin = placement(name);
+    const peer = this.peer(pin);
+    const { link } = peer;
+    const refresh = () => this.refresh(pin.workerId, peer);
     const status = await link.rpc<RuntimeStatus | null>('get', { name });
     if (!status) return null;
     return {
       status,
-      connect: async () => new RemoteBox(link, name),
+      connect: async () => new RemoteBox(link, name, undefined, refresh),
       start: async () => {
         await link.rpc('start', { name });
-        return new RemoteBox(link, name);
+        await refresh();
+        return new RemoteBox(link, name, undefined, refresh);
       },
     };
   }
@@ -501,7 +511,7 @@ export class ControllerRuntime implements RuntimeProvider {
     const pin = placement(name),
       p = this.peer(pin);
     await p.link.rpc('remove', { name });
-    await this.poll(pin.workerId, p);
+    await this.refresh(pin.workerId, p);
   }
   async listManaged(options?: { withSize?: boolean }) {
     const results = await Promise.all(
