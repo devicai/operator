@@ -17,3 +17,5 @@ config.yml
 .DS_Store
 .idea
 .vscode
+
+bin/

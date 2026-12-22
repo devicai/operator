@@ -73,7 +73,7 @@ export interface ExcludeConfig {
  * Build the predicate that decides whether a path is excluded from a full
  * snapshot. Used both to filter the `docker diff` list and the delete manifest.
  */
-export function buildExcludeMatcher(cfg: ExcludeConfig): (path: string) => boolean {
+export function captureFilters(cfg: ExcludeConfig) {
   const prefixes = [...ALWAYS_EXCLUDE_PREFIXES];
   if (cfg.cleanup !== 'none') prefixes.push(...CONSERVATIVE_EXCLUDE_PREFIXES);
   if (cfg.cleanup === 'aggressive') prefixes.push(...AGGRESSIVE_EXTRA_PREFIXES);
@@ -86,6 +86,11 @@ export function buildExcludeMatcher(cfg: ExcludeConfig): (path: string) => boole
     else segments.push(e);
   }
 
+  return { prefixes, segments, subpaths };
+}
+
+export function buildExcludeMatcher(cfg: ExcludeConfig): (path: string) => boolean {
+  const { prefixes, segments, subpaths } = captureFilters(cfg);
   return (raw: string): boolean => {
     const p = raw.startsWith('/') ? raw : `/${raw}`;
     for (const pre of prefixes) {

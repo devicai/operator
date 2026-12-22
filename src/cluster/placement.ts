@@ -3,6 +3,7 @@ import type { ControllerConfig, WorkerConfig } from './config';
 export type Capacity = WorkerConfig['capacity'];
 export interface WorkerStatus {
   captureVersion?: number;
+  filesystemCaptureVersion?: number;
   restoreVersion?: number;
   directS3Version?: number;
   parallelS3Version?: number;

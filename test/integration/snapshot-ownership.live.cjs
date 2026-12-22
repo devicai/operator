@@ -191,7 +191,7 @@ async function until(fn, message) {
       mode: 0o600,
     });
     const log = fs.openSync(path.join(dir, 'app.log'), 'a', 0o600);
-    app = spawn(process.execPath, [path.join(root, 'dist/main.js')], {
+    const start = () => spawn(process.execPath, [path.join(root, 'dist/main.js')], {
       cwd: dir,
       env: {
         ...process.env,
@@ -200,6 +200,7 @@ async function until(fn, message) {
       },
       stdio: ['ignore', log, log],
     });
+    app = start();
     await until(async () => {
       try {
         return (
@@ -414,6 +415,10 @@ async function until(fn, message) {
     // The third ends with a literal CR. Only LF separates archive entries.
     // A restore from the Docker cache alone would mask a failed archive.
     if (captureScope === 'full') {
+      if (process.env.OPERATOR_QA_RESTRICTED === '1') {
+        await command(owner.sandboxId,
+          'mkdir /workspace/hidden && printf retained >/workspace/hidden/private && chmod 000 /workspace/hidden/private && chmod 600 /workspace/hidden');
+      }
       await command(
         owner.sandboxId,
         "node -e 'for (const n of [254,255,13]) require(\"fs\").writeFileSync(Buffer.concat([Buffer.from(\"/workspace/bad\"), Buffer.from([n])]),String(n))'",
@@ -431,6 +436,41 @@ async function until(fn, message) {
         });
         return !!committed;
       }, 'the latest committed generation must also be portable');
+      if (process.env.OPERATOR_QA_RESTRICTED === '1') {
+        assert.equal(committed.archiveState, 'verified');
+        assert.equal(committed.metadata.fullCapture.where, 'docker-export');
+        assert.equal(committed.archiveSha256, crypto.createHash('sha256')
+          .update(fs.readFileSync(committed.snapshotPath)).digest('hex'));
+        assert.equal(execFileSync('tar', ['xOzf', committed.snapshotPath, 'workspace/hidden/private']).toString(), 'retained');
+      }
+      if (process.env.OPERATOR_QA_RESTART === '1') {
+        // Recreate the durable state after a commit with an abandoned attempt.
+        // Leave the previous artifact in place and the Docker image untouched.
+        const { previousLocal, archiveSha256, persistVersion, _id } = committed;
+        assert(fs.existsSync(previousLocal.path));
+        app.kill('SIGKILL');
+        await new Promise(resolve => app.once('exit', resolve));
+        const interrupted = await conn.db.collection('snapshots').updateOne(
+          { _id, persistVersion, archiveSha256 },
+          { $set: {
+            archiveState: 'archiving', archiveAttempt: crypto.randomUUID(),
+            snapshotPath: previousLocal.path, tarballVersion: previousLocal.version,
+          }, $unset: { previousLocal: '', archiveSha256: '' } },
+        );
+        assert.equal(interrupted.matchedCount, 1);
+        app = start();
+        await until(async () => {
+          committed = await conn.db.collection('snapshots').findOne({
+            _id, persistVersion, tarballVersion: persistVersion,
+            archiveState: 'verified', archiveAttempt: null,
+          });
+          return !!committed;
+        }, 'restart should reconcile the interrupted generation');
+        assert.equal(committed.archiveSha256, crypto.createHash('sha256')
+          .update(fs.readFileSync(committed.snapshotPath)).digest('hex'));
+        assert.equal(execFileSync('tar', ['xOzf', committed.snapshotPath, 'workspace/marker']).toString(), 'committed\n');
+        console.log('Verified recovery of an interrupted archive after restart');
+      }
       const check = [
         'cd / && tar -xzpf -',
         "node -e 'for (const n of [254,255,13]) require(\"assert\").strictEqual(require(\"fs\").readFileSync(Buffer.concat([Buffer.from(\"/workspace/bad\"), Buffer.from([n])]),\"utf8\"),String(n))'",
@@ -623,12 +663,17 @@ async function until(fn, message) {
     }
     for (const id of snapshots) {
       try {
-        docker('image', 'rm', 'devic-snapshot:' + id);
+        const refs = docker('image', 'ls', '--filter', 'label=devic-sandbox.snapshot=' + id, '--format', '{{.Repository}}:{{.Tag}}');
+        for (const ref of refs.split('\n')) {
+          if (ref === 'devic-snapshot:' + id || ref.startsWith('devic-snapshot:' + id + '.g-')) {
+            docker('image', 'rm', ref);
+          }
+        }
       } catch {}
     }
     for (const name of [mongoName, redisName]) {
       try {
-        docker('rm', '-f', name);
+        docker('rm', '-fv', name);
       } catch {}
     }
     console.log('Local diagnostic log: ' + path.join(dir, 'app.log'));

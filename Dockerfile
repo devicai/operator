@@ -1,3 +1,9 @@
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS archive
+ARG TARGETARCH
+WORKDIR /src
+COPY native/snapshot ./
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /operator-snapshot .
+
 FROM node:24-alpine AS builder
 
 WORKDIR /app
@@ -14,6 +20,7 @@ FROM node:24-alpine
 RUN apk add --no-cache zstd openssl
 
 WORKDIR /app
+COPY --from=archive /operator-snapshot ./bin/operator-snapshot
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/package.json ./

@@ -19,6 +19,7 @@ import {
   unlinkSync,
 } from 'fs';
 import { dirname, isAbsolute, resolve } from 'path';
+import { DockerCapture, hasFilesystemCapture } from './filesystem-capture';
 import { CONFIG } from '../config/config.loader';
 import { DockerHardeningConfig, ModuleConfig } from '../config/config.types';
 import { createFirewall, removeFirewall, sweepFirewalls } from './docker-firewall';
@@ -134,6 +135,7 @@ function splitImageRef(ref: string): { repo: string; tag: string } {
 export class DockerRuntimeProvider implements RuntimeProvider {
   private readonly logger = new Logger(DockerRuntimeProvider.name);
   private readonly docker: Docker;
+  readonly captureFilesystem?: DockerCapture['capture'];
   private readonly runtime: string;
   private readonly defaultNetwork: string;
   private readonly hardening: Required<DockerHardeningConfig>;
@@ -172,6 +174,10 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     this.docker = new Docker({
       socketPath: docker?.socketPath ?? '/var/run/docker.sock',
     });
+    if (hasFilesystemCapture) {
+      const capture = new DockerCapture(this.docker);
+      this.captureFilesystem = capture.capture.bind(capture);
+    }
     this.runtime = docker?.runtime ?? 'sysbox-runc';
     this.defaultNetwork = docker?.network ?? 'bridge';
     this.hardening = {
@@ -517,7 +523,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     // before Docker's TTY collects the log, to preserve identical path bytes.
     const strict = this.hardening.sysboxApplicationMode;
     if (strict) await this.ensureDaemonInfo();
-    const cmd = `sleep 8; ${buildManifestFindCommand()} | cat`;
+    const cmd = `sleep 8; ${buildManifestFindCommand()} > /tmp/.devic-runtime-manifest && cat /tmp/.devic-runtime-manifest`;
     const container = await this.docker.createContainer({
       Image: image,
       Entrypoint: ['sh', '-c'],
@@ -543,7 +549,8 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     try {
       if (strict) checkApplicationContainer(await container.inspect(), this.hardening);
       await container.start();
-      await container.wait();
+      const exit = await container.wait();
+      if (exit.StatusCode !== 0) throw new InvalidManifestError('Incomplete base manifest');
       const buf = (await container.logs({
         stdout: true,
         stderr: false,
@@ -821,6 +828,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
 
     return {
       ref,
+      id: info.Id,
       uniqueSizeBytes: await this.uniqueImageSize(ref),
       layers,
     };
@@ -831,10 +839,10 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     return splitImageRef(ref).repo === this.snapshotRepository;
   }
 
-  async imageExists(ref: string): Promise<boolean> {
+  async imageExists(ref: string, expectedId?: string): Promise<boolean> {
     try {
-      await this.docker.getImage(ref).inspect();
-      return true;
+      const current = await this.docker.getImage(ref).inspect();
+      return !expectedId || current.Id === expectedId;
     } catch {
       return false;
     }
@@ -907,7 +915,8 @@ export class DockerRuntimeProvider implements RuntimeProvider {
         if (repo !== repository) continue;
         out.push({
           ref,
-          tag,
+          id: img.Id,
+          tag: img.Labels?.[SNAPSHOT_IMAGE_LABEL] || tag,
           uniqueSizeBytes: await this.uniqueImageSize(ref),
           createdAtMs: img.Created ? img.Created * 1000 : 0,
           inUse: inUse.has(img.Id),
@@ -1486,6 +1495,7 @@ class DockerSandbox implements RuntimeSandbox {
     if (!image) throw new Error('could not resolve base image for diff');
     const base = await this.ctx.getBaseManifest(image);
     const out = await this.execRaw(buildManifestFindCommand());
+    if (out.code !== 0) throw new InvalidManifestError('Incomplete live manifest');
     const current = parseManifest(out.stdout);
     if (current.size === 0) {
       throw new Error('live manifest walk returned no entries');
