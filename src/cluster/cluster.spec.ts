@@ -1,3 +1,4 @@
+import { ControllerRuntime } from './controller';
 import { randomUUID, createHash } from 'node:crypto';
 import { mkdtemp, rm, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -188,4 +189,69 @@ it('requires explicit HTTPS storage on direct download workers and S3 on their c
   expect(() => validateCluster(config(cp, { ...base, snapshots: {
     s3: { ...snapshots.s3, endpoint: 'http://localhost' },
   } }))).toThrow();
+});
+
+describe('capacity after a lifecycle change', () => {
+  function cluster() {
+    const controller = new ControllerRuntime(cp, 80);
+    const status = {
+      ...worker('a'),
+      captureVersion: 2,
+      capacity: { ...capacity, memoryMib: 768 },
+      used: need,
+    };
+    const name = workerName({ workerId: 'a', volume: status.volume }, 'oldsession01');
+    let running = true;
+    const rpc = jest.fn(async (op: string) => {
+      if (op === 'get') return running ? 'running' : 'stopped';
+      if (op === 'status') return { ...status, used: running ? need : empty() };
+      if (op === 'start') running = true;
+      if (op === 'detach') running = false;
+    });
+    const peer = { status, link: { rpc }, last: Date.now() };
+    (controller as any).peers.set('a', peer);
+    controller.requestCapacity = jest.fn(() => false);
+    return { controller, name, peer, rpc };
+  }
+
+  it('immediately reuses a detached slot without requesting additional capacity', async () => {
+    const { controller, name } = cluster();
+    const box = await (await controller.get(name))!.connect();
+    await box.detach();
+    expect(controller.workers()[0].used).toEqual(empty());
+    const next = controller.plan('nextsession1', 1, 512);
+    expect(next.workerId).toBe('a');
+    expect(controller.requestCapacity).not.toHaveBeenCalled();
+    controller.cancel(next.name);
+    const resumed = await (await controller.get(name))!.start();
+    expect(controller.workers()[0].used).toEqual(need);
+    await resumed.detach();
+    expect(controller.workers()[0].used).toEqual(empty());
+  });
+
+  it('takes a fresh reading even when a pre-stop poll is in flight', async () => {
+    const { controller, name, peer, rpc } = cluster();
+    const box = await (await controller.get(name))!.connect();
+    let finish!: () => void;
+    const wait = new Promise<void>((resolve) => (finish = resolve));
+    rpc.mockImplementationOnce(async () => {
+      await wait;
+      return peer.status;
+    });
+    const previous = (controller as any).poll('a', peer);
+    const stopped = box.detach();
+    await Promise.resolve();
+    finish();
+    await Promise.all([previous, stopped]);
+    expect(rpc.mock.calls.map(([op]) => op)).toEqual(['get', 'status', 'detach', 'status']);
+    expect(controller.workers()[0].used).toEqual(empty());
+  });
+
+  it('retains the previous reading when the worker refuses to stop', async () => {
+    const { controller, name, rpc } = cluster();
+    const box = await (await controller.get(name))!.connect();
+    rpc.mockRejectedValueOnce(Error('still running'));
+    await expect(box.detach()).rejects.toThrow('still running');
+    expect(controller.workers()[0].used).toEqual(need);
+  });
 });
