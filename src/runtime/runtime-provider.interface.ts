@@ -286,6 +286,7 @@ export interface SandboxAddress {
 }
 
 export interface RuntimeProvider {
+  captureFilesystem?: import('./filesystem-capture').FilesystemCapture;
   onPrewarmChange?: () => void;
   prewarmInventory?: import('../cluster/controller').ControllerRuntime['prewarmInventory'];
   reservePrewarm?: import('../cluster/controller').ControllerRuntime['reservePrewarm'];
@@ -392,7 +393,7 @@ export interface RuntimeProvider {
     options?: CommitImageOptions,
   ): Promise<CommittedImageInfo>;
 
-  imageExists?(ref: string): Promise<boolean>;
+  imageExists?(ref: string, expectedId?: string): Promise<boolean>;
 
   /** Remove an image. Idempotent; resolves false when it was in use. */
   removeImage?(ref: string): Promise<boolean>;
@@ -419,6 +420,7 @@ export interface CommitImageOptions {
 }
 
 export interface CommittedImageInfo {
+  id?: string;
   ref: string;
   /** Bytes not shared with any other image, i.e. what this image really costs. */
   uniqueSizeBytes: number;
@@ -427,6 +429,7 @@ export interface CommittedImageInfo {
 }
 
 export interface CachedImageInfo {
+  id?: string;
   /** Addressable reference: the tag when it has one, the image id otherwise. */
   ref: string;
   /** The snapshot this image belongs to (the tag IS the snapshotId). */

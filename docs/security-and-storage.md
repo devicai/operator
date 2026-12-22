@@ -87,7 +87,24 @@ Creation, ZIP import and linked saves upload immutable objects. MongoDB publishe
 
 Remote mode requires `commitLive: false` so a successful save always has a portable archive. A matching local image skips download and extraction. Cold restores overlap the download with container creation, verify length and digest before extraction, and share one temporary file between concurrent readers. The last reader removes the file. Budget scratch space for parallel captures and cold reads. The existing disk meter covers local snapshot paths only. Monitor the bucket, transient disk usage and Docker image cache separately.
 
-Docker streams captures and root restores. Gzip charges compression to the sandbox. Zstd level 3 uses host CPU. Non-root restores retain a seekable archive for permission checks. Other runtime providers keep the existing staging path. ZIP imports also enforce `uploads.maxExpandedSnapshotMb` and `uploads.maxSnapshotEntries` before repacking.
+### Portable full snapshots
+
+The Docker image includes a Go helper for full snapshots of non-browser sandboxes. When developing from source, build it for the machine running Operator and restart the service.
+
+```sh
+mkdir -p bin
+(cd native/snapshot && go test ./... && go build -o ../../bin/operator-snapshot .)
+```
+
+The worker freezes a running container for its Docker commit and compares stopped exports against the original base image. No application is started in the export containers. Plan for a scan of the merged filesystem, worker-side compression, a bounded in-memory base index and scratch space for one large file per export. Keep the original base available. External volumes, unsupported entry types or attributes, and incomplete streams fail the capture. The export currently accepts up to 32 GiB of tar input, 500,000 included entries and 20,000 deletions. The existing exclusions for volatile paths and configured caches apply. Workdir, browser and older worker captures still use the guest tools. A worker reporting support must complete the export or report an error.
+
+A successful local commit makes the new image available immediately. While `tarballVersion` trails `persistVersion`, keep the image and its base on this host. Do not run external image pruning during this period. For pre-commit records without a tarball version, the original archive is current. The standalone service checks for interrupted exports at startup and every 30 seconds. Failures back off to one hour. Alert on `archiveState=recovery_required` after three failures and check image identity, available storage, unsupported metadata and the original base before retrying. Automatic attempts continue. The current file and one previous local generation can coexist, so allow space for both and the next capture.
+
+A verified local archive has a byte count and SHA-256. A successful export only advances the pointer if the source, version, writer and attempt still match. A local commit alone cannot survive loss of the host. Distributed saves still require journal publication and verification of the remote artifact. Keep the worker until the save completes.
+
+### Other capture paths
+
+Docker streams guest captures and root restores. For guest captures gzip runs in the sandbox and zstd uses host CPU. Non-root restores retain a seekable archive for permission checks. Other runtime providers keep the existing staging path. ZIP imports also enforce `uploads.maxExpandedSnapshotMb` and `uploads.maxSnapshotEntries` before repacking.
 
 ### Local measurements
 

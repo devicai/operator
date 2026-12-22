@@ -21,6 +21,8 @@ import {
   workerName,
 } from './placement';
 import { Link, receiveWindow, setReceiveWindow, Unavailable } from './wire';
+import { receiveFilesystem } from './filesystem-transfer';
+import { FilesystemCapture } from '../runtime/filesystem-capture';
 import { RemoteBox } from './remote-box';
 import {
   DirectResult,
@@ -475,6 +477,13 @@ export class ControllerRuntime implements RuntimeProvider {
       this.cancel(cfg.name);
     }
   }
+  readonly captureFilesystem: FilesystemCapture = async (source, options, dest, attempt) => {
+    if (!('container' in source)) throw Error('Only the worker may select its image');
+    const peer = this.peer(placement(source.container));
+    if (peer.status?.filesystemCaptureVersion !== 1) return null;
+    return receiveFilesystem(peer.link, source.container, options, dest, attempt);
+  };
+
   async get(name: string) {
     const link = this.link(name);
     const status = await link.rpc<RuntimeStatus | null>('get', { name });

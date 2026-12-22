@@ -27,6 +27,22 @@ export class SnapshotRepository extends BaseRepository<SnapshotDocument> {
       .exec();
   }
 
+  // One standalone writer reconciles interrupted or failed background saves.
+  async *outstandingArchives() {
+    const cursor = this.model.find({
+      status: 'ready', imageState: 'ready', remoteArtifact: null,
+      saveState: { $ne: 'saving' }, tarballVersion: { $type: 'number' },
+      $expr: { $and: [
+        { $lt: ['$tarballVersion', '$persistVersion'] },
+        { $eq: ['$imageSourceVersion', '$persistVersion'] },
+      ] },
+      $or: [{ archiveRetryAt: null }, { archiveRetryAt: { $lte: new Date() } }],
+    } as any).sort({ updatedAt: 1 }).limit(32).cursor({ batchSize: 4 });
+    try {
+      for await (const doc of cursor) yield doc as SnapshotDocument;
+    } finally { await cursor.close(); }
+  }
+
   async *journalEntries(kind: 'interrupted' | 'retired', now = new Date()) {
     const filter = kind === 'interrupted'
       ? { saveId: { $exists: true }, saveState: 'saving' }

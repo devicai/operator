@@ -89,6 +89,28 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
 
   /** snapshotIds with a consolidation running, so two never overlap. */
   private readonly consolidating = new Set<string>();
+  private readonly queued = new Map<string, SnapshotDocument>();
+  private retryTimer?: NodeJS.Timeout;
+  private reconciling = false;
+
+  async reconcileArchives(): Promise<void> {
+    if (this.reconciling || !this.refreshTarball || !this.isEnabled()) return;
+    this.reconciling = true;
+    try {
+      for await (const doc of this.snapshotRepo.outstandingArchives()) {
+        if (!this.consolidating.has(doc.snapshotId)) await this.consolidate(doc);
+      }
+    } catch {
+      this.logger.warn('Snapshot archive reconciliation interrupted');
+    } finally { this.reconciling = false; }
+  }
+
+  startReconciliation(): void {
+    if (!this.isEnabled() || this.retryTimer) return;
+    void this.reconcileArchives();
+    this.retryTimer = setInterval(() => void this.reconcileArchives(), 30000);
+    this.retryTimer.unref();
+  }
 
   constructor(
     private readonly snapshotRepo: SnapshotRepository,
@@ -192,7 +214,10 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
   async consolidate(snapshot: SnapshotDocument): Promise<void> {
     const snapshotId = snapshot.snapshotId;
     if (this.consolidating.has(snapshotId)) {
-      this.logger.debug(`Consolidation for ${snapshotId} already in flight`);
+      const waiting = this.queued.get(snapshotId);
+      if (!waiting || (snapshot.persistVersion ?? 0) > (waiting.persistVersion ?? 0)) {
+        this.queued.set(snapshotId, snapshot);
+      }
       return;
     }
     this.consolidating.add(snapshotId);
@@ -230,6 +255,11 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
       }
     } finally {
       this.consolidating.delete(snapshotId);
+      const next = this.queued.get(snapshotId);
+      this.queued.delete(snapshotId);
+      if (next && (next.persistVersion ?? 0) > (snapshot.persistVersion ?? 0)) {
+        this.scheduleConsolidation(next);
+      }
     }
   }
 
@@ -258,6 +288,7 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
   }
 
   onApplicationShutdown(): void {
+    clearInterval(this.retryTimer);
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
@@ -307,7 +338,7 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
     if ((snapshot.imageSourceVersion ?? -1) !== (snapshot.persistVersion ?? 0)) {
       return false;
     }
-    return this.runtime.imageExists!(snapshot.imageRef).catch(() => false);
+    return this.runtime.imageExists!(snapshot.imageRef, snapshot.imageDigest).catch(() => false);
   }
 
   /** Record that a restore was served from the image, for LRU ordering. */
@@ -339,7 +370,7 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
     snapshot: SnapshotDocument,
     opts: { keepUsable?: boolean } = {},
   ): Promise<void> {
-    if (snapshot.browserEnabled || !this.isEnabled()) return;
+    if (snapshot.browserEnabled || !this.isEnabled() || this.tarballLag(snapshot) > 0) return;
     if (!this.applyTarball) {
       this.logger.warn('No tarball applier registered; skipping image build');
       return;
@@ -354,14 +385,16 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
     // The version this build is for. If a newer capture lands while we work,
     // the result describes content nobody wants and is thrown away.
     const builtVersion = snapshot.persistVersion ?? 0;
-    const ref = this.refFor(snapshotId);
+    const ref = this.runtime.captureFilesystem
+      ? this.refFor(snapshotId) + '.g-' + nanoid(16)
+      : this.refFor(snapshotId);
     const helper = `snapimg-${nanoid(10)}`;
     const docId = (snapshot as any)._id.toString();
 
     // A consolidation replaces a working image with an equivalent one that is
     // merely shallower, so announcing 'building' would send every restore down
     // the tarball path for no reason. The tag flips atomically at the commit.
-    if (!opts.keepUsable) await this.setState(docId, 'building');
+    if (!opts.keepUsable && !this.runtime.captureFilesystem) await this.setState(docId, 'building');
 
     const started = Date.now();
     try {
@@ -376,7 +409,7 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
         {},
       );
       const currentVersion = current?.persistVersion ?? 0;
-      if (currentVersion !== builtVersion) {
+      if (!current || currentVersion !== builtVersion || this.tarballLag(current) > 0) {
         this.logger.log(
           `Discarding image for ${snapshotId}: built from version ` +
             `${builtVersion}, snapshot is now at ${currentVersion}`,
@@ -385,7 +418,7 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
         // newer version, dropping it here would delete the only fresh copy —
         // so only the pre-commit flow, where the tag still points at content
         // nobody wants, may clear it.
-        if (!opts.keepUsable) {
+        if (!opts.keepUsable && !this.runtime.captureFilesystem) {
           await this.runtime.removeImage?.(ref).catch(() => undefined);
           await this.setState(docId, 'none');
         }
@@ -396,11 +429,10 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
         labels: { 'devic-sandbox.snapshot': snapshotId },
       });
 
-      await this.snapshotRepo.updateById(
-        docId,
-        {
+      const patch = {
           $set: {
             imageState: 'ready',
+            imageDigest: info.id,
             imageRef: info.ref,
             imageSourceVersion: builtVersion,
             imageBuiltAt: new Date(),
@@ -410,16 +442,28 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
             imageLayers: info.layers,
             imageGeneration: 0,
           },
-        },
-        {},
-      );
+        };
+      if (this.runtime.captureFilesystem) {
+        const published = await this.snapshotRepo.updateOne({
+          snapshotId, status: 'ready',
+          persistVersion: builtVersion || { $in: [null, 0] },
+          saveState: { $ne: 'saving' },
+        } as any, patch, {});
+        if (!published) return;
+      } else {
+        await this.snapshotRepo.updateById(docId, patch, {});
+      }
       this.logger.log(
         `Snapshot ${snapshotId} image ready: ${info.ref} ` +
           `(${fmt(info.uniqueSizeBytes)}, ${info.layers} layers, ` +
           `${Math.round((Date.now() - started) / 1000)}s)`,
       );
     } catch (err) {
-      await this.setState(docId, 'failed');
+      if (this.runtime.captureFilesystem) {
+        if (!opts.keepUsable) await this.snapshotRepo.updateOne({
+          snapshotId, persistVersion: builtVersion || { $in: [null, 0] }, imageState: 'building',
+        } as any, { $set: { imageState: 'failed' } }, {});
+      } else await this.setState(docId, 'failed');
       this.logger.warn(
         `Image build for snapshot ${snapshotId} failed, restores will use the ` +
           `tarball: ${(err as Error).message}`,
@@ -448,6 +492,11 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
    *
    * @param snapshotId when given, only that snapshot's leftovers are swept.
    */
+  private held(doc: SnapshotDocument | null | undefined): boolean {
+    return !!doc && (this.tarballLag(doc) > 0 || doc.saveState === 'saving' ||
+      !!doc.archiveAttempt || this.consolidating.has(doc.snapshotId) || this.building.has(doc.snapshotId));
+  }
+
   private async pruneSuperseded(snapshotId?: string): Promise<number> {
     if (!this.runtime.listSnapshotImages || !this.runtime.removeImage) return 0;
     const images = await this.runtime.listSnapshotImages(this.repository);
@@ -457,6 +506,8 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
     let freed = 0;
     let dropped = 0;
     for (const img of stale) {
+      const current = await this.snapshotRepo.findOne({ snapshotId: img.tag } as any, {});
+      if (this.held(current) || current?.imageDigest === img.ref || (img.id && current?.imageDigest === img.id)) continue;
       if (!(await this.runtime.removeImage(img.ref))) continue;
       freed += img.uniqueSizeBytes;
       dropped++;
@@ -545,7 +596,13 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
       let dropped = 0;
       let freed = 0;
       for (const img of free) {
-        if (alive.has(img.tag)) continue;
+        if (alive.has(img.tag)) {
+          // A per-generation tag cannot be reused by a later commit. Keep
+          // recently staged images through the publish window and all retries.
+          if (!/\.g-[A-Za-z0-9_-]{16}$/.test(img.ref) || Date.now() - img.createdAtMs < 3600000) continue;
+          const current = await this.snapshotRepo.findOne({ snapshotId: img.tag } as any, {});
+          if (!current || current.imageRef === img.ref || (img.id && current.imageDigest === img.id) || this.held(current)) continue;
+        } else if (img.id && await this.snapshotRepo.findOne({ snapshotId: img.tag } as any, {})) continue;
         if (!(await this.runtime.removeImage!(img.ref))) continue;
         dropped++;
         freed += img.uniqueSizeBytes;
@@ -593,7 +650,9 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
         { limit: 1000 },
       );
       const lastUsed = new Map<string, number>();
+      const heldTags = new Set<string>();
       for (const d of docs.data ?? []) {
+        if (this.held(d)) heldTags.add(d.snapshotId);
         const t =
           (d.imageLastUsedAt ? new Date(d.imageLastUsedAt).getTime() : 0) ||
           (d.imageBuiltAt ? new Date(d.imageBuiltAt).getTime() : 0);
@@ -601,7 +660,7 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
       }
 
       const candidates = images
-        .filter((i) => !i.inUse)
+        .filter((i) => !i.inUse && !heldTags.has(i.tag))
         .sort(
           (a, b) => (lastUsed.get(a.tag) ?? 0) - (lastUsed.get(b.tag) ?? 0),
         );
@@ -610,11 +669,21 @@ export class SnapshotImageService implements OnModuleInit, OnApplicationShutdown
       let dropped = 0;
       for (const img of candidates) {
         if (total - freed <= cap) break;
-        const ok = await this.runtime.removeImage!(img.ref);
+        const current = await this.snapshotRepo.findOne({ snapshotId: img.tag } as any, {});
+        if (this.held(current) || (img.id && (!current || current.imageRef !== img.ref))) continue;
+        // A mutable tag could have moved after listImages. Delete only the
+        // concrete image that was inspected, then clear by generation.
+        const ok = await this.runtime.removeImage!(img.id || img.ref);
         if (!ok) continue;
         freed += img.uniqueSizeBytes;
         dropped++;
-        await this.forgetImage(img.tag);
+        if (img.id && current) {
+          await this.snapshotRepo.updateOne({
+            snapshotId: img.tag, imageRef: img.ref, saveState: { $ne: 'saving' },
+            persistVersion: current.persistVersion ?? null,
+          } as any, { $set: { imageState: 'none' },
+            $unset: { imageRef: '', imageDigest: '', imageSourceVersion: '', imageSizeBytes: '' } }, {});
+        } else await this.forgetImage(img.tag);
       }
 
       const held = images.length - candidates.length;

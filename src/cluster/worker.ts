@@ -1,3 +1,4 @@
+import { captureOptions } from '../runtime/filesystem-capture';
 import { Logger } from '@nestjs/common';
 import { connect as tlsConnect } from 'node:tls';
 import {
@@ -142,6 +143,7 @@ class Worker {
     }
     return {
       captureVersion: 2,
+      ...(this.runtime.captureFilesystem && { filesystemCaptureVersion: 1 }),
       restoreVersion: 1,
       ...(this.downloads && { directS3Version: 1, parallelS3Version: 1 }),
       dockerRuntime: this.config.runtime.docker?.runtime ?? 'sysbox-runc',
@@ -599,6 +601,25 @@ class Worker {
         stream.respond({ ':status': 200 });
         await pipeline(source, stream);
         return;
+      }
+      case 'capture-filesystem': {
+        if (!this.runtime.captureFilesystem) throw Error('Unsupported filesystem capture');
+        const options = captureOptions.parse(args.options);
+        const attempt: import('./volume').CaptureAttempt = { id: z.string().uuid().parse(args.saveId) };
+        const file = join(tmpdir(), 'operator-export-' + randomUUID());
+        return withCaptureFile(file, async (sink, source) => {
+          const report = await this.runtime.captureFilesystem!({ container: name }, options, sink, attempt);
+          if (!report || !attempt.stored?.size) throw Error('Incomplete filesystem capture');
+          const metadata = Buffer.from(JSON.stringify(report));
+          stream.respond({
+            ':status': 200, 'operator-save-id': attempt.id,
+            'operator-report-size': String(metadata.length),
+            'operator-capture-size': String(attempt.stored.size),
+            'operator-capture-sha256': attempt.stored.sha256,
+          });
+          stream.write(metadata);
+          await pipeline(source(), stream);
+        });
       }
       case 'capture': {
         const file = join(tmpdir(), 'operator-capture-' + randomUUID());

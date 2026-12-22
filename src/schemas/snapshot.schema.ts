@@ -384,6 +384,14 @@ export class Snapshot {
   })
   @Prop()
   tarballVersion?: number;
+
+  @Prop() imageDigest?: string;
+  @Prop() archiveAttempt?: string;
+  @Prop() archiveFailures?: number;
+  @Prop() archiveRetryAt?: Date;
+  @Prop() archiveSha256?: string;
+  @Prop() archiveState?: string;
+  @Prop({ type: Object }) previousLocal?: { path: string; version: number };
 }
 
 export type SnapshotDocument = Snapshot & Document;
