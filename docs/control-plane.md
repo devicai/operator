@@ -165,6 +165,15 @@ Older direct-download peers continue to use sequential reads, and no additional 
 
 The worker associates the digest, size and codec with the allocation, container and control session. It stages the compressed object on its private volume, rejects size and SHA-256 mismatches before extraction and decompresses Zstandard locally. The staging limit is shared across concurrent downloads, with a further 64 MiB free-space margin. Size it for peak concurrent demand. The worker limits Zstandard output with `maxExpandedMib` (default 16384). The download timeout is four minutes with a 30-second socket inactivity limit. Keep the existing sandbox disk limits for extraction. Separate concurrent cold allocations may each download the same generation.
 
+Each direct restore or prefetch RPC has a 300 s deadline. The worker sends
+one HTTP/2 informational response (102) after verifying the file and checking
+its destination. This allows 180 s for extraction while preserving the original
+deadline for fast downloads and capping the RPC at 420 s. Older workers keep
+the 300 s deadline. A disconnect cancels streaming to Docker. The staging
+limit, URL lifetime, browser wait and any client or proxy timeouts are
+independent. The restored sandbox gets its full TTL on entering `running`,
+before its start command and route publication.
+
 Roll out worker configuration first. Until both roles opt in the existing transfer path remains active. Workers without this capability, local pins, forced reads during a save, prewarming, exports and saves keep their existing paths. Disable `directWorkerDownload` on the controller to roll back. An invalid configured destination fails closed on a direct read.
 
 For a direct transfer, `metadata.restoreTiming.transport` is `worker-s3`. `workerDownloadBytes` counts verified compressed bytes and `workerDownloadMs` includes local staging and verification. `acquireMs` includes signing and coordination. `replayMs` excludes this acquisition time. The first restore can include an image commit. Check `cache` for `built`, `hit` or `bypass` on each new sandbox.

@@ -1425,6 +1425,7 @@ export class SnapshotsService implements OnModuleInit {
         {
           $set: {
             status: SandboxStatus.RUNNING,
+            expiresAt: new Date(Date.now() + ttlSeconds * 1000),
             'metadata.restoredFromImage': fromImage || hit || timing.cache === 'built',
             'metadata.restoreTiming': timing,
           },
@@ -2261,6 +2262,13 @@ export class SnapshotsService implements OnModuleInit {
     let publishing = false;
     try {
       if (!this.imageService.canCommitLive()) return null;
+      // Limit outstanding local generations only when explicitly configured.
+      // Decline the commit before mutating the image or its version.
+      const threshold = this.config.snapshots?.imageCache?.consolidateAtTarballLag;
+      if (this.runtime.captureFilesystem && threshold && Number.isSafeInteger(threshold) &&
+          threshold > 0 && this.imageService.tarballLag(snapshotDoc) >= threshold) {
+        return null;
+      }
 
       // Committing on top of an image that is already deep would produce one
       // the runtime refuses to start. Hand this save to the tarball path and
@@ -2436,9 +2444,15 @@ export class SnapshotsService implements OnModuleInit {
       _id: snapshot._id, status: SnapshotStatus.READY, persistVersion: version,
       imageRef, imageSourceVersion: version, imageGeneration: snapshot.imageGeneration ?? null,
       tarballVersion: snapshot.tarballVersion, snapshotPath: snapshot.snapshotPath,
+      imageDigest: snapshot.imageDigest ?? null, imageState: 'ready', remoteArtifact: null,
     };
     const claim = await this.snapshotRepo.updateOne({
       ...generation, ownerSandboxId: snapshot.ownerSandboxId ?? null,
+      // Never replace a different foreground writer's progress marker.
+      ...(snapshot.saveState === SnapshotSaveState.SAVING && snapshot.savingSandboxId
+        ? { $or: [{ saveState: SnapshotSaveState.IDLE }, { saveState: SnapshotSaveState.SAVING,
+            savingSandboxId: snapshot.savingSandboxId, saveStage: SnapshotSaveStage.COMMITTING }] }
+        : { saveState: { $ne: SnapshotSaveState.SAVING } }),
       archiveAttempt: snapshot.archiveAttempt ?? null,
     } as any, { $set: { archiveAttempt: attempt, archiveState: 'archiving',
       saveStage: SnapshotSaveStage.TARBALL, saveStageSince: new Date() } }, {});
@@ -2474,8 +2488,11 @@ export class SnapshotsService implements OnModuleInit {
       const digest = await this.sealLocal(tmp, target, expected);
       // Never overwrite the referenced file. A stale completion is allowed
       // to abandon only its own unique file, not a subsequent generation.
-      const updated = await this.snapshotRepo.updateOne({
-        ...match, ownerSandboxId: snapshot.ownerSandboxId ?? null, saveState: { $ne: 'saving' },
+      const exact = {
+        ...match, saveState: { $ne: SnapshotSaveState.SAVING }, savingSandboxId: null,
+      };
+      const publish = (owner: string | null) => this.snapshotRepo.updateOne({
+        ...exact, ownerSandboxId: owner,
       } as any, {
         $set: {
           snapshotPath: target, sizeBytes: digest.size, tarballVersion: version,
@@ -2485,6 +2502,17 @@ export class SnapshotsService implements OnModuleInit {
         },
         $unset: { archiveAttempt: '', archiveRetryAt: '', saveStage: '', saveStageSince: '' },
       }, {});
+      let updated = await publish(snapshot.ownerSandboxId ?? null);
+      // A new session can acquire the same immutable generation during
+      // capture. Retry once with its observed owner, only for a digest-pinned
+      // export with a verified checksum. Never write the owner itself.
+      if (!updated && snapshot.imageDigest && /^sha256:[a-f0-9]{64}$/.test(snapshot.imageDigest) &&
+          this.runtime.captureFilesystem && expected) {
+        const current = await this.snapshotRepo.findOne(exact as any, {});
+        if (current && current.ownerSandboxId !== snapshot.ownerSandboxId) {
+          updated = await publish(current.ownerSandboxId ?? null);
+        }
+      }
       if (!updated) {
         this.discardCapture(target);
         throw Error('Publication superseded');

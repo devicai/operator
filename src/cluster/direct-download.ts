@@ -238,7 +238,10 @@ export class DirectDownloads {
     const abort = () => t.stop.abort();
     stream.once('close', abort);
     try {
-      const result = await this.download(t, url, immediate);
+      const result = await this.download(t, url, immediate, () => {
+        if (!stream.destroyed && !stream.closed && !stream.headersSent)
+          stream.additionalHeaders({ ':status': 102, 'operator-restore': 'verified' });
+      });
       if (result.expired && !t.renewed && !t.stop.signal.aborted) {
         t.renewed = true;
         t.active = false;
@@ -258,7 +261,8 @@ export class DirectDownloads {
   private async download(
     t: Ticket,
     raw: string,
-    immediate?: Destination,
+    immediate: Destination | undefined,
+    verified: () => void,
   ): Promise<DirectResult> {
     const url = checkSource(raw, this.limits.baseUrl);
     const { object } = t;
@@ -308,10 +312,14 @@ export class DirectDownloads {
         const waitForTargetMs = Math.round(performance.now() - verifiedAt);
         if (!(await current())) throw Error('Restore allocation changed');
         signal.throwIfAborted();
+        // The 240 s signal covers staging. A disconnected controller must
+        // still stop feeding Docker after the staging deadline has elapsed.
+        const applySignal = t.stop.signal;
+        verified();
         const apply = performance.now();
         if ('guestPath' in target) {
           if (object.codec !== 'gzip') throw Error('Expected gzip file');
-          await box.copyFromHost(src, target.guestPath);
+          await box.copyFromHost(src, target.guestPath, applySignal);
         } else {
           const transform =
             object.codec === 'zstd' ? createZstdDecompress() : undefined;
@@ -321,8 +329,9 @@ export class DirectDownloads {
             if (expanded > this.limits.maxExpandedMib * mib)
               transform.destroy(Error('Expansion limit'));
           });
-          await box.extractArchive!(target.command, src, transform);
+          await box.extractArchive!(target.command, src, transform, applySignal);
         }
+        applySignal.throwIfAborted();
         return {
           expired: false,
           bytes: object.size,
