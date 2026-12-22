@@ -108,6 +108,16 @@ export function loadConfig(configPath?: string): ModuleConfig {
   };
 
   const s3 = resolved.snapshots.s3;
+  if (s3?.requireRemote !== undefined &&
+      (typeof s3.requireRemote !== 'boolean' || (s3.requireRemote && s3.enabled !== true))) {
+    throw new Error('snapshots.s3.requireRemote requires enabled S3');
+  }
+  const pins = resolved.runtime.docker?.images?.pinnedIds;
+  if (pins !== undefined && (!pins || typeof pins !== 'object' || Array.isArray(pins) ||
+      Object.entries(pins).some(([ref, id]) => !ref.trim() ||
+        typeof id !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(id)))) {
+    throw new Error('runtime.docker.images.pinnedIds requires full Docker image IDs');
+  }
   if (s3?.enabled) {
     if (
       s3.enabled !== true ||

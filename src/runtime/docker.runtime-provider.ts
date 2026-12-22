@@ -285,11 +285,12 @@ export class DockerRuntimeProvider implements RuntimeProvider {
       ? applicationEnv(requested)
       : requested;
     await this.ensureImage(cfg.image, cfg.baselineImage);
+    const admitted = this.pinnedId(cfg.image) ?? cfg.image;
     if (cachedId) {
       // Worker-only path. Never pull a supplied cache reference or take one
       // from the wire. Resolve and launch by immutable local image ID.
       const derived = await this.docker.getImage(cachedId).inspect();
-      const base = await this.docker.getImage(cfg.image).inspect();
+      const base = await this.docker.getImage(admitted).inspect();
       const labels = derived.Config?.Labels;
       if (!cfg.allocation || !labels || derived.Id !== cachedId ||
           labels['operator.restore.owner'] !== cfg.allocation.owner ||
@@ -363,7 +364,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     try {
       const container = await this.docker.createContainer({
         name: cfg.name,
-        Image: cachedId ?? cfg.image,
+        Image: cachedId ?? admitted,
         Env: env,
         WorkingDir: cfg.workdir,
         User: runAsUser || undefined,
@@ -402,7 +403,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
               cfg.networkPolicy === 'deny-all' ? 0 : cfg.exposedHttpPort,
             ),
           }),
-          ...(cfg.baselineImage ? { [BASELINE_IMAGE_LABEL]: cfg.baselineImage } : {}),
+          ...(cfg.baselineImage ? { [BASELINE_IMAGE_LABEL]: this.pinnedId(cfg.baselineImage) ?? cfg.baselineImage } : {}),
         },
       });
 
@@ -525,7 +526,7 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     if (strict) await this.ensureDaemonInfo();
     const cmd = `sleep 8; ${buildManifestFindCommand()} > /tmp/.devic-runtime-manifest && cat /tmp/.devic-runtime-manifest`;
     const container = await this.docker.createContainer({
-      Image: image,
+      Image: this.pinnedId(image) ?? image,
       Entrypoint: ['sh', '-c'],
       Cmd: [cmd],
       Tty: true, // raw stdout, no stream demuxing needed
@@ -1074,6 +1075,11 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     }
   }
 
+  private pinnedId(image: string): string | undefined {
+    const pins = this.config.runtime.docker?.images?.pinnedIds;
+    return pins && Object.hasOwn(pins, image) ? pins[image] : undefined;
+  }
+
   private async ensureImage(image: string, baseline?: string): Promise<void> {
     // Snapshot images are built by this module, never named by a caller: the
     // repository is fixed in config and only commitImage() writes to it. Their
@@ -1101,14 +1107,19 @@ export class DockerRuntimeProvider implements RuntimeProvider {
         `Image '${image}' is not permitted by runtime.docker.images.allowlist`,
       );
     }
+    // A pin is a pre-provisioning contract. Never pull a moving tag if the
+    // worker lacks the reviewed image. Launch by immutable ID after admission.
+    const expected = this.pinnedId(image);
     try {
       const local = await this.docker.getImage(image).inspect();
+      if (expected && local.Id !== expected)
+        throw new Error('Docker base image does not match its pin');
       if (local?.Config?.Labels?.['operator.restore.owner'])
         throw new Error('Worker restore images are private');
-      await this.assertImageSize(image);
+      await this.assertImageSize(expected ?? image);
       return;
     } catch (err: any) {
-      if (err.statusCode !== 404) throw err;
+      if (expected || err.statusCode !== 404) throw err;
     }
     this.logger.log(`Pulling image ${image}...`);
     const stream = (await this.docker.pull(image)) as NodeJS.ReadableStream;
