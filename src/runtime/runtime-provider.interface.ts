@@ -254,13 +254,13 @@ export interface RuntimeSandbox {
     transform?: import('stream').Transform,
     attempt?: import('../cluster/volume').CaptureAttempt,
   ): Promise<void>;
-  extractArchive?(command: string, src: string, transform?: import('stream').Transform): Promise<void>;
+  extractArchive?(command: string, src: string, transform?: import('stream').Transform, signal?: AbortSignal): Promise<void>;
 
   /** Copy a single file out of the sandbox to the host filesystem. */
   copyToHost(guestPath: string, hostPath: string): Promise<void>;
 
   /** Copy a single file from the host filesystem into the sandbox. */
-  copyFromHost(hostPath: string, guestPath: string): Promise<void>;
+  copyFromHost(hostPath: string, guestPath: string, signal?: AbortSignal): Promise<void>;
 
   /** Stop the sandbox without removing its filesystem state. */
   detach(): Promise<void>;

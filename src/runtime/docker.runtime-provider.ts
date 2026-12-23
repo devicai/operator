@@ -1354,9 +1354,11 @@ class DockerSandbox implements RuntimeSandbox {
       input?: Buffer;
       inputFile?: string;
       transform?: Transform;
+      signal?: AbortSignal;
       browserOptions?: Docker.ExecCreateOptions;
     } = {},
   ): Promise<{ code: number; stdout: Buffer; stderr: Buffer }> {
+    opts.signal?.throwIfAborted();
     const withStdin = opts.input !== undefined || opts.inputFile !== undefined;
     const exec = await this.container.exec({
       ...(opts.browserOptions || { Cmd: ['/bin/sh', '-c', command] }),
@@ -1384,12 +1386,22 @@ class DockerSandbox implements RuntimeSandbox {
     if (opts.inputFile !== undefined) {
       // Feed the hijacked socket with backpressure, then half-close stdin.
       // Its readable half stays open until the command reports its result.
-      await Promise.all([
-        completed,
-        opts.transform
-          ? pipeline(createReadStream(opts.inputFile), opts.transform, stream)
-          : pipeline(createReadStream(opts.inputFile), stream),
-      ]);
+      // A pipeline may already have half-closed stdin while tar is still
+      // running. Keep cancellation attached until Docker closes stdout too.
+      const abort = () => stream.destroy(new Error('Restore cancelled'));
+      opts.signal?.addEventListener('abort', abort, { once: true });
+      try {
+        if (opts.signal?.aborted) abort();
+        await Promise.all([
+          completed,
+          opts.transform
+            ? pipeline(createReadStream(opts.inputFile), opts.transform, stream)
+            : pipeline(createReadStream(opts.inputFile), stream),
+        ]);
+        opts.signal?.throwIfAborted();
+      } finally {
+        opts.signal?.removeEventListener('abort', abort);
+      }
     } else {
       if (opts.input !== undefined) {
         stream.write(opts.input);
@@ -1643,8 +1655,8 @@ class DockerSandbox implements RuntimeSandbox {
     }
   }
 
-  async extractArchive(command: string, src: string, transform?: Transform) {
-    const { code, stderr } = await this.execRaw(command, { inputFile: src, transform });
+  async extractArchive(command: string, src: string, transform?: Transform, signal?: AbortSignal) {
+    const { code, stderr } = await this.execRaw(command, { inputFile: src, transform, signal });
     if (code !== 0) throw new Error('Archive extraction failed: ' + stderr.toString().slice(0, 4096));
   }
 
@@ -1752,7 +1764,7 @@ class DockerSandbox implements RuntimeSandbox {
     }
   }
 
-  async copyFromHost(hostPath: string, guestPath: string): Promise<void> {
+  async copyFromHost(hostPath: string, guestPath: string, signal?: AbortSignal): Promise<void> {
     // Sysbox exposes a different mount namespace to Docker's archive API.
     // Stage and rename as the terminal user, publishing only a complete file.
     const { mode, size } = statSync(hostPath);
@@ -1768,7 +1780,7 @@ class DockerSandbox implements RuntimeSandbox {
       `chmod ${(mode & 0o777).toString(8)} "$tmp"`,
       `[ ! -d ${dest} ] && mv -f "$tmp" ${dest}`,
     ].join('\n');
-    const { code, stderr } = await this.execRaw(command, { inputFile: hostPath });
+    const { code, stderr } = await this.execRaw(command, { inputFile: hostPath, signal });
     if (code !== 0) {
       throw new Error(
         `copyFromHost ${guestPath} failed (exit ${code}): ${stderr.toString('utf8').trim()}`,

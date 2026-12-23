@@ -275,3 +275,20 @@ it('uses a fresh, serial grant if the cached image commit failed', async () => {
     x.rpc.mock.calls.filter((c) => c[0] === 'direct-restore'),
   ).toHaveLength(1);
 });
+
+it('grants the full TTL at registration even after a slow cold restore', async () => {
+  const x = setup();
+  const start = Date.now();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    x.receive.mockImplementationOnce(async () => {
+      clock.mockReturnValue(start + 76_000);
+      return ok;
+    });
+    await x.run();
+    const running = x.updated.mock.calls.find(([, u]) => u.$set.status === 'running');
+    expect(running?.[1].$set.expiresAt).toEqual(new Date(start + 136_000));
+  } finally {
+    clock.mockRestore();
+  }
+});

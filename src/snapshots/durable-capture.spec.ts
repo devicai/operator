@@ -79,6 +79,67 @@ describe('generation publication', () => {
     dir = await mkdtemp(join(tmpdir(), 'operator-publication-'));
   });
   afterEach(async () => rm(dir, { recursive: true, force: true }));
+  it.each([
+    'owner', 'owner-again', 'saving', 'writer', 'version', 'digest', 'remote', 'attempt', 'stage',
+  ])('rechecks the sealed generation across a change of %s', async (mode) => {
+    const original = join(dir, 'old.tar.gz');
+    await writeFile(original, 'original');
+    const before = { ...lag, snapshotPath: original, imageDigest: 'sha256:' + 'a'.repeat(64) };
+    const doc: any = { ...before };
+    const matches = (filter: any) => Object.entries(filter).every(([key, value]) => {
+      if (key === 'saveState') return doc[key] !== (value as any).$ne;
+      return (doc[key] ?? null) === value;
+    });
+    const repo = {
+      updateOne: async (filter: any, change: any) => {
+        if (!matches(filter)) return null;
+        Object.assign(doc, change.$set);
+        for (const k of Object.keys(change.$unset ?? {})) delete doc[k];
+        return { ...doc };
+      },
+      findOne: async (filter: any) => {
+        if (!matches(filter)) return null;
+        const observed = { ...doc };
+        if (mode === 'owner-again') doc.ownerSandboxId = 'third';
+        return observed;
+      },
+    };
+    const captureFilesystem = jest.fn(async (source, _opts, dest, attempt) => {
+      expect(source.expectedId).toBe(before.imageDigest);
+      await writeFile(dest, 'sealed');
+      attempt.stored = await hashFile(dest);
+      doc.ownerSandboxId = 'next';
+      if (mode === 'saving') doc.saveState = 'saving';
+      if (mode === 'writer') doc.savingSandboxId = 'next';
+      if (mode === 'version') doc.persistVersion++;
+      if (mode === 'digest') doc.imageDigest = 'sha256:' + 'b'.repeat(64);
+      if (mode === 'remote') doc.remoteArtifact = { key: 'other' };
+      if (mode === 'attempt') doc.archiveAttempt = 'other';
+      return { changed: 1, excluded: 0, deletes: [] };
+    });
+    if (mode === 'stage') Object.assign(doc, { saveState: 'saving', saveStage: 'committing' });
+    const svc = Object.assign(Object.create(SnapshotsService.prototype), {
+      config, runtime: { captureFilesystem }, snapshotRepo: repo, logger: { warn: jest.fn() },
+    });
+    const result = await svc.refreshTarballFromImage(before);
+    expect(await readFile(original, 'utf8')).toBe('original');
+    if (mode === 'owner') {
+      expect(result).toMatchObject({
+        ownerSandboxId: 'next', tarballVersion: 30, archiveState: 'verified', archiveFailures: 0,
+      });
+      expect(await readFile(result.snapshotPath, 'utf8')).toBe('sealed');
+    } else {
+      expect(result).toBeNull();
+      expect(doc.snapshotPath).toBe(original);
+      expect(doc.tarballVersion).toBe(26);
+      expect(await readdir(dir)).toEqual(['old.tar.gz']);
+      if (mode === 'stage') {
+        expect(doc.saveStage).toBe('committing');
+        expect(captureFilesystem).not.toHaveBeenCalled();
+      }
+    }
+  });
+
   it.each(['ok', 'new-writer', 'corrupt', 'failed'] as const)(
     'handles %s without overwriting the old archive',
     async (mode) => {

@@ -165,11 +165,59 @@ Older direct-download peers continue to use sequential reads, and no additional 
 
 The worker associates the digest, size and codec with the allocation, container and control session. It stages the compressed object on its private volume, rejects size and SHA-256 mismatches before extraction and decompresses Zstandard locally. The staging limit is shared across concurrent downloads, with a further 64 MiB free-space margin. Size it for peak concurrent demand. The worker limits Zstandard output with `maxExpandedMib` (default 16384). The download timeout is four minutes with a 30-second socket inactivity limit. Keep the existing sandbox disk limits for extraction. Separate concurrent cold allocations may each download the same generation.
 
+Each direct restore or prefetch RPC has a 300 s deadline. The worker sends
+one HTTP/2 informational response (102) after verifying the file and checking
+its destination. This allows 180 s for extraction while preserving the original
+deadline for fast downloads and capping the RPC at 420 s. Older workers keep
+the 300 s deadline. A disconnect cancels streaming to Docker. The staging
+limit, URL lifetime, browser wait and any client or proxy timeouts are
+independent. The restored sandbox gets its full TTL on entering `running`,
+before its start command and route publication.
+
 Roll out worker configuration first. Until both roles opt in the existing transfer path remains active. Workers without this capability, local pins, forced reads during a save, prewarming, exports and saves keep their existing paths. Disable `directWorkerDownload` on the controller to roll back. An invalid configured destination fails closed on a direct read.
 
 For a direct transfer, `metadata.restoreTiming.transport` is `worker-s3`. `workerDownloadBytes` counts verified compressed bytes and `workerDownloadMs` includes local staging and verification. `acquireMs` includes signing and coordination. `replayMs` excludes this acquisition time. The first restore can include an image commit. Check `cache` for `built`, `hit` or `bypass` on each new sandbox.
 
 On a parallel miss, `workerOverlapMs` measures how much of the worker download and verification happened before the new container was bound to its reservation. `workerWaitForTargetMs` measures time the verified file spent waiting for the extraction target, including control RPC latency. Both are worker-local intervals. Do not add these fields to the total or interpret overlap as measured time saved. The end-to-end comparison must use the API response times.
+
+### Opening a link during a cold restore
+
+The ingress returns a short, uncached HTTP 503 waiting page while it restores
+the snapshot. Keep the HTML body and the `Retry-After` header intact at the
+reverse proxy. Forward the original Host and allow uncached requests to
+`/__devic/status`. The browser polls this path and reloads the same URL
+when the application starts listening. The application request timeout is
+independent of the total wait. API clients calling restore synchronously
+still need a suitable request deadline.
+
+For a cluster where a cold restore can take six minutes, these are example
+settings for a lab with an available worker. Merge them into the existing
+ingress configuration.
+
+```yaml
+ingress:
+  autoRestartTimeoutSeconds: 600
+  autoRestartClaimSeconds: 720
+  tokenTtlSeconds: 900
+```
+
+- The page normally waits 120 s. Provisioning a worker can add time to the
+  default. Allow time for file transfer, extraction, image creation and the
+  application startup. An explicit value overrides the provisioning allowance.
+- The Redis claim normally lasts 300 s plus the provisioning allowance. Set
+  it above the longest restore so another visit cannot start a second attempt.
+  A longer lease delays recovery if the controller dies.
+- Signed links and their cookies share an expiry, 300 s from issuance by
+  default. Increasing this setting extends the bearer access window for all
+  signed links issued by that instance. Choose it separately from the page
+  timeout. Account for the age of the link when opened, any pending save,
+  worker provisioning and the time needed to use the app. Where a longer
+  access window is unacceptable, issue a fresh link through the trusted app.
+
+A 401 or persistent 403 during polling prompts the visitor to reopen the sandbox
+with a fresh link. A single 403 can occur during route publication and gets
+one retry within the original time limit. The page retries temporary network failures within its existing
+budget. A reported wait for a save or a worker can refresh that budget.
 
 ### Restore measurements
 

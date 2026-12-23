@@ -26,6 +26,8 @@ function makeService(over: {
   outOfHeadroom?: boolean;
   commit?: jest.Mock;
   cleanupPreset?: string;
+  native?: boolean;
+  threshold?: number;
 } = {}) {
   const snapshotDoc = {
     _id: { toString: () => 'oid-snap' },
@@ -44,6 +46,7 @@ function makeService(over: {
     }),
   };
 
+  Object.assign(snapshotRepo, { updateOne: jest.fn().mockResolvedValue(snapshotDoc) });
   const commit =
     over.commit ??
     jest.fn().mockResolvedValue({
@@ -53,6 +56,7 @@ function makeService(over: {
     });
 
   const imageService = {
+    tarballLag: (doc: any) => doc.persistVersion - (doc.tarballVersion ?? doc.persistVersion),
     canCommitLive: jest.fn().mockReturnValue(over.canCommitLive ?? true),
     isOutOfLayerHeadroom: jest.fn().mockReturnValue(over.outOfHeadroom ?? false),
     scheduleConsolidation: jest.fn(),
@@ -70,8 +74,9 @@ function makeService(over: {
     snapshotRepo,
     sandboxRepo,
     imageService,
-    runtime: { commitImage: commit },
-    config: { snapshots: { cleanup: over.cleanupPreset ?? 'conservative' } },
+    runtime: { commitImage: commit, captureFilesystem: over.native ? jest.fn() : undefined },
+    config: { snapshots: { cleanup: over.cleanupPreset ?? 'conservative',
+      imageCache: { consolidateAtTarballLag: over.threshold } } },
     logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
   });
 
@@ -296,4 +301,16 @@ describe('persistByCommit', () => {
       SnapshotSaveStage.COMMITTING,
     ]);
   });
+});
+
+it.each([
+  [2, 2, null],
+  [2, 3, 'saved'],
+  [2, undefined, 'saved'],
+  [undefined, 0, 'saved'],
+  [0, 0, 'saved'],
+] as const)('selects the portable path at explicit lag limit %s with archive v%s', async (threshold, tarballVersion, expected) => {
+  const x = makeService({ native: true, threshold, snapshot: { tarballVersion } });
+  expect(await x.run()).toBe(expected);
+  expect(x.commit).toHaveBeenCalledTimes(expected ? 1 : 0);
 });

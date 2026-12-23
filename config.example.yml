@@ -198,8 +198,8 @@ snapshots:
     # deliberately not `docker export | import`, which flattens to one layer but
     # shares nothing with the base and so costs a full copy of it per snapshot.
     consolidateAtLayers: 40
-    # Also consolidate once the tarball is this many versions behind, which
-    # bounds how long the freshest copy of a snapshot lives only as an image.
+    # Standalone Docker with native capture writes a synchronous archive on
+    # the next save at this many outstanding versions. Omit for warning only.
     consolidateAtTarballLag: 5
 
 # Size limits (MiB) for multipart uploads. Keep aligned with the reverse

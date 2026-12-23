@@ -714,8 +714,15 @@ Three things to know:
   snapshot between hosts all read it — but it is refreshed in the background,
   off the save path. Until it catches up, `tarballVersion` is behind
   `persistVersion` and that gap is the window in which the freshest copy exists
-  only as a container image. `consolidateAtTarballLag` bounds it, and the UI
-  shows it.
+  only as a container image. The UI shows this gap. On standalone Docker with
+  native capture, setting `snapshots.imageCache.consolidateAtTarballLag` to a
+  positive integer forces the next save at that gap to write the archive
+  synchronously. A limit of 2 allows gaps of 1 and 2, then requires a portable
+  save. This can make that save slower. Omitting the setting keeps background
+  refresh with a warning at 5. This limits versions, not elapsed time.
+  A new linked session can inherit an in-flight export only when the image
+  digest, generation, archive and export attempt still match and no save is
+  active. Remote saves keep their existing journal.
 - **Nothing here can lose a save.** A workdir snapshot, a runtime that cannot
   commit, a layer stack out of headroom, or an outright failure all fall back to
   the tarball path unchanged.

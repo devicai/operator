@@ -323,9 +323,9 @@ export interface SnapshotImageCacheConfig {
    */
   consolidateAtLayers?: number;
   /**
-   * Also consolidate once the tarball is this many versions behind the image.
-   * Default: 5. Bounds the window in which the freshest copy of a snapshot
-   * exists only as a container image.
+   * Positive integer. At this lag the next standalone Docker save with
+   * native capture writes the tarball synchronously. Unset warns at 5
+   * and keeps background refresh.
    */
   consolidateAtTarballLag?: number;
 }
