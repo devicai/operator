@@ -92,7 +92,7 @@ All configuration is in `config.yml`. Environment variables are supported via `$
 | `extensions` | Dynamic entity scoping (for multi-tenancy) |
 | `auth` | API key authentication for REST and terminal |
 | `ingress`, `traffic` | [Signed preview URLs and traffic rules](docs/security-and-storage.md) |
-| `snapshots` | [Archive storage, compression and image cache](docs/security-and-storage.md#snapshot-storage) |
+| `snapshots` | [Archive storage, compression and image cache](docs/security-and-storage.md#snapshot-storage) and [offline migration to and from S3](docs/snapshot-migration.md) |
 | `webhooks` | Event-driven HTTP callbacks |
 | `resourceLimits` | Module-wide caps for total RAM, snapshot disk usage and per-sandbox disk |
 

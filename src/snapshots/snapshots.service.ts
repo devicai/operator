@@ -736,6 +736,8 @@ export class SnapshotsService implements OnModuleInit {
     scope: ExtensionScope,
   ): Promise<SnapshotDocument> {
     checkLinkMode(this.config.ingress, dto.ingressAccess);
+    if (dto.storage === 'local' && this.config.snapshots?.s3?.requireRemote)
+      throw new BadRequestException('This installation requires S3 snapshots');
     const sandboxDoc = await this.findSandbox(dto.sandboxId, scope);
     if (sandboxDoc.status !== SandboxStatus.RUNNING) {
       throw new BadRequestException(`Sandbox is not running (status: ${sandboxDoc.status})`);

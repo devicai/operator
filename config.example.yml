@@ -67,6 +67,8 @@ runtime:
     # Docker Official Images and major public registries. An empty list allows
     # any image. Entries match by exact repo, `prefix/` (directory) or `prefix*`.
     images:
+      # Exact image reference → preloaded Docker image ID. See docs/snapshot-migration.md.
+      pinnedIds: {}
       allowlist:
         - node
         - python
@@ -139,6 +141,7 @@ snapshots:
   # Omit credential fields to use the standard AWS credential provider chain.
   s3:
     enabled: false
+    requireRemote: false # reject storage=local on snapshot creation when enabled
     bucket: ${OPERATOR_S3_BUCKET:-}
     endpoint: ${OPERATOR_S3_ENDPOINT:-}
     region: ${OPERATOR_S3_REGION:-us-east-1}

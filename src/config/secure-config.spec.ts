@@ -60,3 +60,11 @@ it.each([
 ])('rejects unsafe configuration %#', (patch) => {
   expect(() => config(patch)).toThrow();
 });
+
+it('rejects invalid pins and an unusable remote-only policy', () => {
+  expect(() => config({ runtime: { type: 'docker', docker: {
+    images: { pinnedIds: { 'node:24': 'latest' } },
+  } } })).toThrow('pinnedIds');
+  expect(() => config({ snapshots: { s3: { enabled: false, requireRemote: true } } }))
+    .toThrow('requireRemote');
+});

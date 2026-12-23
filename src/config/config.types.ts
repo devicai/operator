@@ -164,6 +164,8 @@ export interface DockerHardeningConfig {
 }
 
 export interface ImagePolicyConfig {
+  /** Exact admitted references that must already resolve to a trusted Docker image ID. */
+  pinnedIds?: Record<string, string>;
   /**
    * Allowed image references. An entry matches when the requested image equals
    * it, or — when the entry ends in `/` or `*` — when the image starts with the
@@ -534,6 +536,8 @@ export interface IngressConfig {
 }
 
 export interface S3Config {
+  /** Reject explicit worker-local placement for new snapshots. */
+  requireRemote?: boolean;
   enabled: boolean;
   bucket: string;
   region?: string;

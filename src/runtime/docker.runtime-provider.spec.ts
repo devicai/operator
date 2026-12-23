@@ -117,6 +117,26 @@ describe('DockerRuntimeProvider', () => {
   });
 
   describe('create', () => {
+    it('launches a pinned base by ID and rejects an absent or moved tag without pulling', async () => {
+      const id = 'sha256:' + 'a'.repeat(64);
+      const config = buildConfig();
+      config.runtime.docker!.images = { pinnedIds: { 'node:24': id } };
+      const provider = await buildProvider(config);
+      const inspect = jest.fn().mockResolvedValueOnce({ Id: id })
+        .mockResolvedValueOnce({ Id: 'different' })
+        .mockRejectedValueOnce(Object.assign(new Error('missing'), { statusCode: 404 }));
+      getImage.mockReturnValue({ inspect });
+      getContainer.mockReturnValue({ inspect: jest.fn().mockRejectedValue({ statusCode: 404 }) });
+      createContainer.mockRejectedValueOnce(new Error('admitted'));
+      const cfg = { name: 'test', image: 'node:24', workdir: '/workspace', cpus: 1, memoryMib: 256, env: {} };
+      await expect(provider.create(cfg)).rejects.toThrow('admitted');
+      expect(createContainer.mock.calls[0][0].Image).toBe(id);
+      await expect(provider.create(cfg)).rejects.toThrow('match its pin');
+      await expect(provider.create(cfg)).rejects.toThrow('missing');
+      expect(createContainer).toHaveBeenCalledTimes(1);
+      expect(pull).not.toHaveBeenCalled();
+    });
+
     it('applies hardening defaults to the HostConfig', async () => {
       getImage.mockReturnValue({ inspect: jest.fn().mockResolvedValue({}) });
       const fake = fakeContainer();
