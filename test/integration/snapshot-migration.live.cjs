@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const { setTimeout: wait } = require('node:timers/promises');
@@ -14,6 +14,8 @@ const { mongo } = require('mongoose');
 const {
   S3Client,
   CreateBucketCommand,
+  DeleteObjectCommand,
+  PutBucketVersioningCommand,
   PutObjectCommand,
 } = require('@aws-sdk/client-s3');
 
@@ -57,10 +59,10 @@ const service = (port, ...args) => {
 const runtimeDir = path.join(dir, 'rollback', '.devic-sandbox', 'snapshots');
 const sourceDir = path.join(dir, 'source');
 const configFile = path.join(dir, 'config.yml');
-let mongoClient, s3, app, base, url, cfg;
+let mongoClient, s3, app, base, url, cfg, binaryHash;
 const sessions = new Set();
-async function until(fn) {
-  for (let attempt = 0; attempt < 120; attempt++) {
+async function until(fn, attempts = 120) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (await fn()) return;
     await wait(250);
   }
@@ -125,10 +127,11 @@ async function stop() {
   clearTimeout(timer);
   app = undefined;
 }
-async function restore(id, save) {
+async function restore(id, save, expectedMarker = id, expire = false) {
   const s = await request('POST', '/snapshots/' + id + '/restore', {
     linked: save,
-    ttlSeconds: 240,
+    ttlSeconds: expire ? 60 : 240,
+    autoExtend: false,
   });
   sessions.add(s.sandboxId);
   const sandbox = docker(
@@ -146,10 +149,13 @@ async function restore(id, save) {
     assert.equal(r.code, 0);
     return r.stdout.trim();
   };
-  assert.equal(
-    await cmd('cat /workspace/marker'),
-    save || id === 'full' ? id : 'saved-' + id,
-  );
+  assert.equal(await cmd('cat /workspace/marker'), expectedMarker);
+  if (id === 'large') {
+    assert.equal(
+      (await cmd('sha256sum /workspace/node')).split(' ')[0],
+      binaryHash,
+    );
+  }
   if (save) {
     await cmd('echo saved-' + id + ' > /workspace/marker');
     await request(
@@ -159,6 +165,7 @@ async function restore(id, save) {
       400,
     );
   }
+  if (expire) return s.sandboxId;
   await request('POST', '/sandboxes/' + s.sandboxId + '/stop', { save });
   sessions.delete(s.sandboxId);
 }
@@ -185,9 +192,32 @@ function cli(from, to, way, action, plan, expected = true) {
   assert.equal(r.status, expected ? 0 : 1, r.stderr);
   return expected ? JSON.parse(r.stdout) : r.stderr;
 }
-async function fixture(id, version, full = false) {
+async function fixture(id, version, full = false, marker = id) {
   const tar = pack();
-  tar.entry({ name: full ? 'workspace/marker' : './marker' }, Buffer.from(id));
+  tar.entry(
+    { name: full ? 'workspace/marker' : './marker' },
+    Buffer.from(marker),
+  );
+  if (id === 'large') {
+    const node = execFileSync(
+      'docker',
+      [
+        'run',
+        '--pull=never',
+        '--rm',
+        '--network=none',
+        '--read-only',
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
+        '--entrypoint=/bin/cat',
+        image,
+        '/usr/local/bin/node',
+      ],
+      { maxBuffer: 256 * 1024 ** 2 },
+    );
+    binaryHash = createHash('sha256').update(node).digest('hex');
+    tar.entry({ name: './node' }, node);
+  }
   tar.finalize();
   const data = full
     ? zstdCompressSync(await buffer(tar))
@@ -299,12 +329,27 @@ async function main() {
   };
   fs.writeFileSync(configFile, JSON.stringify(cfg), { mode: 0o600 });
   fs.mkdirSync(sourceDir);
+  const forward = (...a) => cli('standalone', 'distributed', 'to-s3', ...a);
+  // One receipt predates versioning. Its object always requires full readback.
+  const plain = await fixture('plain', 1);
+  await source.insertOne(plain);
+  const unversioned = forward('stage', forward('plan').plan);
+  assert.equal(unversioned.readbackBytes, plain.sizeBytes);
+  await s3.send(
+    new PutBucketVersioningCommand({
+      Bucket: bucket,
+      VersioningConfiguration: { Status: 'Enabled' },
+    }),
+  );
+  const large = await fixture('large', 4);
+  assert.ok(large.sizeBytes > 8 * 1024 ** 2);
   await source.insertMany([
     await fixture('legacy', 0),
     await fixture('one', 1),
     await fixture('replace', 1, true),
+    await fixture('edited', 2),
+    large,
   ]);
-  const forward = (...a) => cli('standalone', 'distributed', 'to-s3', ...a);
   const sessionsDb = mongoClient.db('standalone').collection('sandboxes');
   await sessionsDb.insertOne({
     sandboxId: 'old',
@@ -321,17 +366,93 @@ async function main() {
     { $set: { status: 'expired' } },
   );
   const plan = forward('plan');
-  assert.equal(plan.count, 3);
+  assert.equal(plan.count, 6);
   assert.equal(await target.countDocuments(), 0);
-  assert.equal(forward('stage', plan.plan).uploaded, 3);
+  const stage = forward('stage', plan.plan);
+  assert.equal(stage.uploaded, 5);
+  assert.equal(stage.readbackBytes, plan.bytes);
   assert.equal(await target.countDocuments(), 0);
-  await source.updateOne({ snapshotId: 'one' }, { $set: { slug: 'changed' } });
+  const ledger = mongoClient.db('distributed').collection('operator_migration');
+  // A pre-upgrade receipt can still save the upload. Verify its bytes on
+  // both sides again because it lacks proof of inspection and object version.
+  await ledger.updateOne(
+    { 'artifact.key': /^qa\/replace\// },
+    { $unset: { inspectedCodec: '', verifiedVersionId: '' } },
+  );
+  const resumed = forward('stage', plan.plan);
+  assert.equal(resumed.reused, 6);
+  assert.equal(resumed.reusedInspections, 5);
+  assert.equal(resumed.verifiedVersions, 4);
+  assert.equal(
+    resumed.readbackBytes,
+    plain.sizeBytes + fs.statSync(path.join(sourceDir, 'replace.tar.zst')).size,
+  );
+  assert.equal(resumed.uploadedBytes, 0);
+  console.log('PASS old receipt required tar inspection and full readback');
+  const original = await ledger.findOne({ 'artifact.key': /^qa\/one\// });
+  assert.ok(
+    original.verifiedVersionId && original.verifiedVersionId !== 'null',
+  );
+  const tampered = await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket,
+      Key: original.artifact.key,
+      Body: Buffer.alloc(original.artifact.size),
+    }),
+  );
+  assert.ok(
+    tampered.VersionId && tampered.VersionId !== original.verifiedVersionId,
+  );
+  forward('apply', plan.plan, false);
+  assert.equal(await target.countDocuments(), 0);
+  await s3.send(
+    new DeleteObjectCommand({
+      Bucket: bucket,
+      Key: original.artifact.key,
+      VersionId: tampered.VersionId,
+    }),
+  );
+  console.log(
+    'PASS same-size replacement rejected despite readable older version',
+  );
+  await source.updateOne(
+    { snapshotId: 'one' },
+    {
+      $set: { slug: 'changed', ingressAccess: 'signed' },
+    },
+  );
   assert.match(forward('apply', plan.plan, false), /Stale/);
+  const changedPath = path.join(sourceDir, 'legacy.tar.gz');
+  const originalBytes = fs.readFileSync(changedPath);
+  fs.writeFileSync(changedPath, Buffer.alloc(originalBytes.length));
+  forward('plan', undefined, false);
+  fs.writeFileSync(changedPath, originalBytes);
+  assert.equal(await target.countDocuments(), 0);
+  console.log(
+    'PASS same-size corrupted local archive rejected during replanning',
+  );
   await source.deleteOne({ snapshotId: 'replace' });
-  await source.insertOne(await fixture('full', 2, true));
-  const apply = forward('apply', forward('plan').plan);
-  assert.equal(apply.reused, 2);
-  assert.equal(apply.uploaded, 1);
+  const edited = await fixture('edited', 3, false, 'changed-v3');
+  await source.replaceOne({ snapshotId: 'edited' }, edited);
+  const added = await fixture('full', 2, true);
+  await source.insertOne(added);
+  const started = Date.now();
+  const delta = forward('plan');
+  assert.equal(delta.reusedInspections, 4);
+  const apply = forward('apply', delta.plan);
+  assert.equal(apply.reused, 4);
+  assert.equal(apply.reusedInspections, 4);
+  assert.equal(apply.verifiedVersions, 3);
+  assert.equal(apply.uploaded, 2);
+  assert.equal(apply.uploadedBytes, added.sizeBytes + edited.sizeBytes);
+  assert.equal(apply.readbackBytes, apply.uploadedBytes + plain.sizeBytes);
+  console.log('PASS incremental plan and apply', {
+    ms: Date.now() - started,
+    bytes: apply.bytes,
+    uploaded: apply.uploadedBytes,
+    downloaded: apply.readbackBytes,
+    verifiedVersions: apply.verifiedVersions,
+  });
   assert.equal(
     await target.countDocuments({ ownerSandboxId: { $exists: true } }),
     0,
@@ -341,20 +462,38 @@ async function main() {
       .db('distributed')
       .collection('operator_migration')
       .countDocuments({ plan: apply.plan }),
-    3,
+    6,
   );
   assert.equal((await target.findOne({ snapshotId: 'one' })).slug, 'changed');
+  assert.equal(
+    (await target.findOne({ snapshotId: 'one' })).ingressAccess,
+    'signed',
+  );
+  assert.equal(
+    (await target.findOne({ snapshotId: 'edited' })).persistVersion,
+    3,
+  );
   assert.equal(await target.countDocuments({ snapshotId: 'replace' }), 0);
   assert.match(forward('apply', apply.plan, false), /unused/);
   console.log(
-    'PASS staged 3, rejected stale plan, reused 2, delta +1 -1, refused overwrite',
+    'PASS 6 snapshots, stale plan, ACL change, +1 -1, changed generation, refused overwrite',
   );
   await start('distributed', true);
+  const expiring = await restore('edited', true, 'changed-v3', true);
   for (const id of ['legacy', 'one']) await restore(id, true);
+  for (const id of ['large', 'plain', 'full']) await restore(id, false);
+  const live = mongoClient.db('distributed').collection('sandboxes');
+  await until(
+    async () =>
+      (await live.findOne({ sandboxId: expiring }))?.status === 'expired',
+    400,
+  );
+  sessions.delete(expiring);
   await stop();
   for (const [id, v] of [
     ['legacy', 1],
     ['one', 2],
+    ['edited', 4],
   ]) {
     const d = await target.findOne({ snapshotId: id });
     assert.equal(d.persistVersion, v);
@@ -362,7 +501,7 @@ async function main() {
     assert.ok(d.recoveryGeneration);
   }
   console.log(
-    'PASS linked HTTP restores and first saves from absent version and v1',
+    'PASS six HTTP restores, two linked stop saves and a real TTL save from v3 to v4',
   );
   fs.mkdirSync(path.dirname(runtimeDir), { recursive: true });
   const bad = await target.findOne({ snapshotId: 'full' });
@@ -389,7 +528,7 @@ async function main() {
   );
   console.log('PASS corrupt object blocked publication');
   const ok = reverse('apply', reverse('plan').plan);
-  assert.equal(ok.restored, 3);
+  assert.equal(ok.restored, 6);
   assert.ok(ok.published);
   assert.equal(
     await local.countDocuments({ remoteArtifact: { $exists: true } }),
@@ -404,9 +543,20 @@ async function main() {
     fs.readFileSync(path.join(runtimeDir, 'full.tar.zst')),
   );
   await start('reverted', false);
-  for (const id of ['legacy', 'one', 'full']) await restore(id, false);
+  for (const id of ['legacy', 'one', 'edited'])
+    await restore(id, false, 'saved-' + id);
+  for (const id of ['full', 'large', 'plain']) await restore(id, false);
+  assert.equal(
+    (await local.findOne({ snapshotId: 'one' })).ingressAccess,
+    'signed',
+  );
+  assert.equal(
+    (await local.findOne({ snapshotId: 'edited' })).persistVersion,
+    4,
+  );
+  assert.equal(await local.countDocuments({ snapshotId: 'replace' }), 0);
   console.log(
-    'PASS reverse migration, exact zstd bytes and both updated HTTP markers without S3',
+    'PASS six HTTP restores without S3, exact zstd and binary bytes, three updated markers',
   );
 }
 (async () => {

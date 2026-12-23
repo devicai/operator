@@ -1,6 +1,7 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -122,6 +123,11 @@ export class RemoteSnapshots {
 
   // Strict read-after-write verification must bypass warm files and leases.
   async verify(artifact: RemoteArtifact) {
+    await this.verifyAndReadVersion(artifact);
+  }
+
+  // Only the GET whose bytes passed verification can establish this identity.
+  async verifyAndReadVersion(artifact: RemoteArtifact) {
     const response = await this.client.send(new GetObjectCommand({
       Bucket: this.config.bucket, Key: artifact.key,
     }));
@@ -131,6 +137,20 @@ export class RemoteSnapshots {
       write(_chunk, _encoding, done) { done(); },
     }));
     if (digest() !== artifact.sha256) throw Error('Stored snapshot checksum mismatch');
+    return response.VersionId;
+  }
+
+  // Migration receipts apply to the current object, never to an older version
+  // that is still readable by ID. ETags and mutable null versions do not count.
+  async isCurrentVersion(artifact: RemoteArtifact, versionId?: string) {
+    if (typeof versionId !== 'string' || !versionId.trim() ||
+        versionId.trim().toLowerCase() === 'null') return false;
+    const head = await this.client.send(new HeadObjectCommand({
+      Bucket: this.config.bucket,
+      Key: artifact.key,
+    }));
+    return !head.DeleteMarker && head.VersionId === versionId &&
+      head.ContentLength === artifact.size;
   }
 
   private readonly directReaders = new Map<string, number>();

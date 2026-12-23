@@ -18,7 +18,7 @@ import {
   type Row,
   validateRemote,
 } from './catalog';
-import { identityOf, inspectArchive } from './archive';
+import { hashArchive, identityOf, inspectArchive } from './archive';
 
 interface Request extends Options {
   source: mongo.Db;
@@ -31,6 +31,58 @@ interface Request extends Options {
 
 const receipts = 'operator_migration';
 const incoming = 'operator_incoming_snapshots';
+
+function receiptKey(doc: Row, sha256: string) {
+  return fingerprint({
+    id: doc.snapshotId,
+    version: doc.persistVersion,
+    sha256,
+  });
+}
+
+interface LedgerEntry {
+  _id: string;
+  scope: string;
+  artifact?: RemoteArtifact;
+  verifiedVersionId?: string;
+  inspectedCodec?: string;
+}
+
+// A fresh export can have different inodes and timestamps. Always hash its
+// bytes, even if the source catalog already has a digest.
+async function inspectStagedSource(
+  file: string,
+  doc: Row,
+  ledger: mongo.Collection<LedgerEntry>,
+  scope: string,
+  prefix: string,
+) {
+  const info = await hashArchive(file, doc);
+  const entry = await ledger.findOne({
+    _id: receiptKey(doc, info.sha256),
+    scope,
+  });
+  if (!entry) return;
+  validateRemote(doc, prefix, entry.artifact);
+  check(entry.artifact.sha256 === info.sha256, 'Invalid upload receipt');
+  const reuseInspection = entry.inspectedCodec === (doc.compression ?? 'gzip');
+  if (!reuseInspection) {
+    // Older receipts did not record the codec used to validate the tar.
+    const checked = await inspectArchive(file, doc);
+    check(
+      checked.sha256 === info.sha256 && checked.identity === info.identity,
+      'Source changed',
+    );
+  }
+  return {
+    info,
+    reuseInspection,
+    receipt: {
+      artifact: entry.artifact,
+      verifiedVersionId: entry.verifiedVersionId,
+    },
+  };
+}
 
 async function sync(path: string) {
   const fd = await open(path, 'r');
@@ -85,11 +137,7 @@ export async function migrate(r: Request) {
     endpoint: r.s3.endpoint,
     pins: r.pins,
   });
-  const ledger = r.target.collection<{
-    _id: string;
-    scope: string;
-    artifact?: RemoteArtifact;
-  }>(receipts);
+  const ledger = r.target.collection<LedgerEntry>(receipts);
   if (collections.length) {
     check(
       (await ledger.findOne({ _id: 'scope' }))?.scope === scope,
@@ -98,10 +146,24 @@ export async function migrate(r: Request) {
   }
   const catalog = await readCatalog(r.source, r);
   const files = new Map<string, { identity: string; sha256: string }>();
+  const cached = new Map<
+    string,
+    { artifact: RemoteArtifact; verifiedVersionId?: string }
+  >();
+  let reusedInspections = 0;
   if (forward) {
     for (const doc of catalog.snapshots) {
       const file = join(directory, basename(doc.snapshotPath));
       check(!files.has(file), 'Shared source path');
+      const stagedSource = collections.length
+        ? await inspectStagedSource(file, doc, ledger, scope, r.prefix)
+        : undefined;
+      if (stagedSource) {
+        files.set(file, stagedSource.info);
+        cached.set(file, stagedSource.receipt);
+        if (stagedSource.reuseInspection) reusedInspections++;
+        continue;
+      }
       files.set(file, await inspectArchive(file, doc));
     }
   }
@@ -113,6 +175,10 @@ export async function migrate(r: Request) {
     bytes: catalog.snapshots.reduce((n, d) => n + d.sizeBytes, 0),
     uploaded: 0,
     reused: 0,
+    reusedInspections,
+    verifiedVersions: 0,
+    readbackBytes: 0,
+    uploadedBytes: 0,
     restored: 0,
     published: false,
   };
@@ -135,21 +201,21 @@ export async function migrate(r: Request) {
       if (forward) {
         const path = join(directory, basename(doc.snapshotPath));
         const source = files.get(path)!;
-        const key = fingerprint({
-          id: doc.snapshotId,
-          version: doc.persistVersion,
-          sha256: source.sha256,
-        });
-        const cached = await ledger.findOne({ _id: key, scope });
-        if (cached) {
-          validateRemote(doc, r.prefix, cached.artifact);
-          artifact = cached.artifact;
-          check(artifact.sha256 === source.sha256, 'Invalid upload receipt');
-          await storage.verify(artifact);
+        const receipt = cached.get(path);
+        if (receipt) {
+          artifact = receipt.artifact;
+          if (
+            await storage.isCurrentVersion(artifact, receipt.verifiedVersionId)
+          ) {
+            result.verifiedVersions++;
+          } else {
+            await storage.verify(artifact);
+            result.readbackBytes += artifact.size;
+          }
           result.reused++;
         } else {
           const copy = join(scratch, 'upload');
-          const checked = await inspectArchive(path, doc, copy);
+          const checked = await hashArchive(path, doc, copy);
           check(
             checked.identity === source.identity &&
               checked.sha256 === source.sha256,
@@ -162,8 +228,17 @@ export async function migrate(r: Request) {
               artifact.size === doc.sizeBytes,
             'Upload mismatch',
           );
-          await storage.verify(artifact);
-          await ledger.insertOne({ _id: key, scope, artifact });
+          const verifiedVersionId =
+            await storage.verifyAndReadVersion(artifact);
+          await ledger.insertOne({
+            _id: receiptKey(doc, source.sha256),
+            scope,
+            artifact,
+            inspectedCodec: doc.compression ?? 'gzip',
+            verifiedVersionId,
+          });
+          result.uploadedBytes += artifact.size;
+          result.readbackBytes += artifact.size;
           result.uploaded++;
         }
       } else {

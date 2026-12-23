@@ -19,6 +19,8 @@ describe('remote archive lifecycle', () => {
   const bytes = randomBytes(13763);
   const objects = new Map<string, Buffer>();
   let reads = 0;
+  let heads = 0;
+  let currentVersion: string | undefined;
   let storage: RemoteSnapshots;
   const server = createServer(async (req, res) => {
     const key = req.url!.split('?')[0];
@@ -34,7 +36,15 @@ describe('remote archive lifecycle', () => {
       case 'GET':
         reads++;
         if (!objects.has(key)) return res.writeHead(404).end();
+        if (currentVersion) res.setHeader('x-amz-version-id', currentVersion);
         return res.end(objects.get(key));
+      case 'HEAD':
+        heads++;
+        if (!objects.has(key)) return res.writeHead(404).end();
+        if (currentVersion) res.setHeader('x-amz-version-id', currentVersion);
+        res.setHeader('Content-Length', objects.get(key)!.length);
+        res.setHeader('ETag', '"opaque"');
+        return res.end();
       case 'DELETE':
         objects.delete(key);
         return res.writeHead(204).end();
@@ -63,6 +73,39 @@ describe('remote archive lifecycle', () => {
     storage.close();
     server.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+  it('only reuses the latest verified object version and length, never an ETag or null version', async () => {
+    const meta = await storage.upload('stage', input);
+    const key = '/operator-test/' + meta.key;
+    try {
+      currentVersion = 'opaque-generation-A';
+      const verified = await storage.verifyAndReadVersion(meta);
+      expect(verified).toBe(currentVersion);
+      const before = reads;
+      const initialHeads = heads;
+      for (const id of [undefined, '', 'null', ' NULL ']) {
+        expect(await storage.isCurrentVersion(meta, id)).toBe(false);
+      }
+      expect(heads).toBe(initialHeads);
+      expect(await storage.isCurrentVersion(meta, verified)).toBe(true);
+      expect(heads).toBe(initialHeads + 1);
+      objects.set(key, bytes.subarray(1));
+      expect(await storage.isCurrentVersion(meta, verified)).toBe(false);
+      objects.set(key, Buffer.alloc(bytes.length));
+      currentVersion = 'opaque-generation-B';
+      expect(await storage.isCurrentVersion(meta, verified)).toBe(false);
+      currentVersion = undefined;
+      expect(await storage.isCurrentVersion(meta, verified)).toBe(false);
+      expect(reads).toBe(before);
+      await expect(storage.verifyAndReadVersion(meta)).rejects.toThrow(
+        'checksum',
+      );
+      objects.delete(key);
+      await expect(storage.isCurrentVersion(meta, verified)).rejects.toThrow();
+    } finally {
+      currentVersion = undefined;
+      await storage.delete(meta);
+    }
   });
   it('verifies stored bytes independently of a warm lease', async () => {
     const meta = await storage.upload('read-back', input);
