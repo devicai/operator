@@ -97,35 +97,65 @@ export function waitingPage(opts: {
         'from Devic.';
     el.textContent = msg || '';
   }
-  function tick(){
-    fetch(${JSON.stringify(STATUS_PATH)},{cache:'no-store'})
-      .then(function(r){return r.json()})
-      .then(function(s){
+  var routed = false;
+  var denied = false;
+  function timeout(){
+    fail('Timed out after ${opts.timeoutSeconds}s.', routed);
+  }
+  function schedule(){
+    var remaining = deadline - Date.now();
+    if(remaining <= 0){ timeout(); return; }
+    setTimeout(tick, Math.min(${poll}, remaining));
+  }
+  async function tick(){
+    var remaining = deadline - Date.now();
+    if(remaining <= 0){ timeout(); return; }
+    var controller = new AbortController();
+    var timer = setTimeout(function(){controller.abort();}, Math.min(10000, remaining));
+    try {
+      var response = await fetch(${JSON.stringify(STATUS_PATH)}, {
+        cache:'no-store', signal:controller.signal
+      });
+      // The registry can publish just before the sandbox document records
+      // its subdomain. Policy fails closed during that brief mismatch.
+      if(response.status === 403 && !denied && Date.now() + ${poll} < deadline){
+        denied = true;
+        schedule();
+        return;
+      }
+      if(response.status === 401 || response.status === 403){
+        document.getElementById('spin').style.display='none';
+        document.getElementById('title').textContent='Access required';
+        document.getElementById('lead').textContent=
+          'Open a new link from the app that shared this sandbox with you.';
+        el.textContent='';
+        return;
+      }
+      if(response.ok){
+        denied = false;
+        var s = await response.json();
         if(s.state==='ready'){ location.reload(); return; }
         if(s.state==='error'){ fail(s.message, s.routed); return; }
-        // A message on a still-starting wake-up means it is blocked on
-        // something known and finite — a save that has to finish first, which
-        // runs for minutes on a large snapshot. Keep waiting: giving up here
-        // would report a failure for work that is going to succeed.
-        if(s.message){
+        routed = !!s.routed;
+        // Only a reported wait (saving a session or starting a worker)
+        // refreshes the budget. Network failures cannot extend it.
+        if(s.state==='starting' && s.message){
           deadline = Date.now() + budget;
           el.textContent = s.message +
             (typeof s.elapsedSeconds==='number' ? ' (' + s.elapsedSeconds + 's)' : '');
-          setTimeout(tick, ${poll});
-          return;
-        }
-        if(Date.now()>deadline){
-          fail('Timed out after ${opts.timeoutSeconds}s.', s.routed);
-          return;
-        }
-        if(typeof s.elapsedSeconds==='number' && s.elapsedSeconds>3){
+        }else if(typeof s.elapsedSeconds==='number' && s.elapsedSeconds>3){
           el.textContent = s.elapsedSeconds + 's';
         }
-        setTimeout(tick, ${poll});
-      })
-      .catch(function(){ setTimeout(tick, ${poll}); });
+      }
+    } catch {
+      // Retry transient failures within the same deadline.
+    } finally {
+      clearTimeout(timer);
+    }
+    schedule();
   }
-  setTimeout(tick, ${poll});
+  // Leave time for one probe when the configured budget is shorter than a poll.
+  setTimeout(tick, Math.min(${poll}, budget / 2));
 })();`;
 
   return shell(
