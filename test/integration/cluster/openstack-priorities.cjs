@@ -66,7 +66,7 @@ const first = target('GRA11', 'd2-8', 0.04);
 const second = target('SBG5', 'd2-8', 0.04);
 const third = target('GRA11', 'c3-4', 0.05);
 
-function lab(t, responses, overrides = {}) {
+function lab(t, responses, overrides = {}, email) {
   const db = client.db(randomUUID());
   const posts = [],
     reads = [],
@@ -164,7 +164,7 @@ function lab(t, responses, overrides = {}) {
       { OS_USERNAME: 'test', OS_PASSWORD: randomUUID() },
       c.projectId,
     );
-    const pool = new OpenStackPool(c, db, runtime, new Nova(c, auth));
+    const pool = new OpenStackPool(c, db, runtime, new Nova(c, auth), email);
     pools.push(pool);
     return pool;
   }
@@ -553,4 +553,107 @@ test('only an owned ACTIVE server with the selected image receives a private for
   instance.status = 'ERROR';
   await pool.reconcile();
   assert.equal(existsSync(grant), false);
+});
+
+test('worker mail survives restart, confirms deletion, deduplicates pressure and retries SMTP separately', async (t) => {
+  const { WorkerMailer } = require('../../../dist/cluster/worker-mailer');
+  const { workerEmail } = require('../../../dist/cluster/email-config');
+  const email = workerEmail.parse({
+    from: 'from@example.org', to: ['ops@example.org'],
+    smtp: { host: 'test.invalid', port: 465, security: 'tls', auth: false }, capacity: {},
+  });
+  const { db, pool, runtime, instances, deletes } = lab(t, ['ACTIVE'], {}, email);
+  const c = {cluster: {role:'control-plane', email, openstack:{deployment:'qa'}}};
+  const hosts = db.collection('operator_openstack_workers');
+  const capacity = {slots:5,cpus:4,memoryMib:4096,diskMib:20480};
+  let used = {slots:4,cpus:0,memoryMib:0,diskMib:0};
+  const local = () => ({id:'local',used,capacity});
+  const cloud = await pool.create(randomUUID());
+  const volume = randomUUID();
+  let active = true;
+  const remote = {id:cloud.id,used:{...used,slots:0},capacity,volume,draining:true};
+  runtime.workers = () => active ? [local(),remote] : [];
+  runtime.prewarmInventory = () => [remote];
+  runtime.authorize = () => {};
+  runtime.confirmEmpty = async () => true;
+  const sent = [];
+  let down = true;
+  function restart() {
+    const service = new WorkerMailer({db}, c, runtime);
+    t.mock.method(service.smtp, 'sendMail', async message => {
+      if (down) throw Error('simulated outage');
+      sent.push(message);
+      return {rejected:[]};
+    });
+    return service;
+  }
+  const first = restart();
+  await first.onApplicationBootstrap();
+  await first.onModuleDestroy();
+  const box = await hosts.findOne({_id:cloud.id});
+  await pool.change(box,{state:'ready',joined:Date.now(),volume});
+  const before = restart();
+  await before.sample();
+  await before.deliver();
+  await before.onModuleDestroy();
+  assert.equal(sent.length,0);
+  assert.equal((await hosts.findOne({_id:cloud.id})).emailQueue[0].attempts,1);
+  await pool.drain(cloud.id);
+  await pool.reconcile();
+  assert.equal(deletes.length,1);
+  assert.equal((await hosts.findOne({_id:cloud.id})).emailQueue.length,1);
+  instances.clear();
+  await pool.reconcile();
+  assert.equal((await hosts.findOne({_id:cloud.id})).emailQueue.length,2);
+  const service = restart();
+  down = false;
+  await service.deliver();
+  assert.equal(sent.length,0);
+  for (const store of [hosts,db.collection('operator_worker_capacity')])
+    await store.updateMany({'emailQueue.0.due':{$exists:true}}, {$set:{'emailQueue.0.due':0}});
+  await service.deliver();
+  await service.deliver();
+  assert.deepEqual(sent.map(x=>x.subject.split(' ').at(-1)), ['started','reached','stopped']);
+  assert.match(sent[1].text,/slots 4\/5/);
+  active=false;
+  await service.sample();
+  active=true;
+  await service.sample();
+  await service.deliver();
+  assert.equal(sent.length,3);
+  used={...used,slots:2};
+  await service.sample();
+  used={...used,cpus:4};
+  await service.sample();
+  await service.deliver();
+  assert.equal(sent.length,4);
+  assert.match(sent[3].text,/cpus 4\/4/);
+  await service.onModuleDestroy();
+});
+
+test('partial SMTP acceptance retries just the failed recipient', async (t) => {
+  const { WorkerMailer } = require('../../../dist/cluster/worker-mailer');
+  const { workerEmail } = require('../../../dist/cluster/email-config');
+  const email = workerEmail.parse({
+    from:'from@example.org', to:['a@example.org','b@example.org'],
+    smtp:{host:'relay.invalid',security:'starttls',port:587,auth:false},capacity:{},
+  });
+  const db=client.db(randomUUID());
+  const capacity={slots:1,memoryMib:512,diskMib:4096,cpus:1};
+  const service=new WorkerMailer({db},{cluster:{role:'control-plane',email}},
+    {workers:()=>[{id:'local',used:capacity,capacity}]});
+  const sent=[];
+  t.mock.method(service.smtp,'sendMail',async message=>{
+    sent.push(message.bcc);
+    return sent.length===1 ? {accepted:email.to.slice(0,1),rejected:email.to.slice(1)} : {rejected:[]};
+  });
+  await service.sample();
+  await service.deliver();
+  const alerts = db.collection('operator_worker_capacity');
+  assert.ok(!JSON.stringify(await alerts.findOne({})).includes('example.org'));
+  await alerts.updateOne({},{$set:{'emailQueue.0.due':0}});
+  await service.deliver();
+  await service.deliver();
+  assert.deepEqual(sent,[email.to,['b@example.org']]);
+  await service.onModuleDestroy();
 });

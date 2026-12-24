@@ -1,3 +1,4 @@
+import { workerEmail } from './email-config';
 import { transferSettings } from './transfer-settings';
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -28,6 +29,7 @@ const cluster = z.discriminatedUnion('role', [
       restorePolicy: z.enum(['always', 'adaptive', 'direct']).optional(),
       preferLowLatency: z.boolean().optional(),
       openstack: openstack.optional(),
+      email: workerEmail.optional(),
       platform: z.enum(['linux/x64', 'linux/arm64']).default('linux/x64'),
       diskMibPerSandbox: positive.default(512),
     })

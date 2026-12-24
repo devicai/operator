@@ -82,7 +82,7 @@ export class OpenStackController {
     )
       throw Error('Include the worker issuer in the controller CA bundle');
     const nova = new Nova(c, identity(process.env, c.projectId));
-    this.pool = new OpenStackPool(c, this.connection.db!, this.runtime, nova);
+    this.pool = new OpenStackPool(c, this.connection.db!, this.runtime, nova, cluster.email);
     await this.pool.start();
   }
 
