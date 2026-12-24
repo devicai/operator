@@ -168,17 +168,19 @@ function fakeWorker() {
     });
     s3.listen(0, '127.0.0.1');
     await once(s3, 'listening');
-    remote = new RemoteSnapshots(
-      {
-        enabled: true,
-        bucket: 'operator-test',
-        prefix: 'data/',
-        endpoint: 'http://127.0.0.1:' + s3.address().port,
-        accessKeyId: randomBytes(12).toString('hex'),
-        secretAccessKey: randomBytes(32).toString('hex'),
-      },
-      dir,
-    );
+    const newReader = (root) =>
+      new RemoteSnapshots(
+        {
+          enabled: true,
+          bucket: 'operator-test',
+          prefix: 'data/',
+          endpoint: 'http://127.0.0.1:' + s3.address().port,
+          accessKeyId: randomBytes(12).toString('hex'),
+          secretAccessKey: randomBytes(32).toString('hex'),
+        },
+        root,
+      );
+    remote = newReader(dir);
     const file = dir + '/test.tar.gz';
     execFileSync(
       'openssl',
@@ -421,6 +423,35 @@ function fakeWorker() {
             );
             assert.equal(reconciled.saveState, 'idle');
             assert.equal(reconciled.pendingSave, undefined);
+            // Check the published bytes through a fresh SDK client and empty
+            // download directory. The old writer's local files cannot help.
+            const freshDir = fs.mkdtempSync(path.join(dir, 'reader-'));
+            const reader = newReader(freshDir);
+            try {
+              const copy = await reader.acquire(reconciled.remoteArtifact);
+              try {
+                assert.equal(path.dirname(copy.path), freshDir);
+                const bytes = fs.readFileSync(copy.path);
+                const tar =
+                  codec === 'zstd'
+                    ? require('node:zlib').zstdDecompressSync(bytes)
+                    : gunzipSync(bytes);
+                const expected =
+                  codec === 'zstd'
+                    ? previousTar
+                    : gunzipSync(fs.readFileSync(file));
+                assert.ok(
+                  tar.equals(expected),
+                  'Fresh restore after reconciliation',
+                );
+              } finally {
+                await copy.release();
+              }
+              assert.deepEqual(fs.readdirSync(freshDir), []);
+            } finally {
+              reader.close();
+              fs.rmSync(freshDir, { recursive: true, force: true });
+            }
             if (codec !== 'zstd')
               assert.equal(
                 (await sandboxes.findOne({ sandboxId: 'sb' })).metadata
