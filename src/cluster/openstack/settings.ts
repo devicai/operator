@@ -1,3 +1,4 @@
+import { transferSettings } from '../transfer-settings';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { forecastPolicy } from './forecast';
@@ -48,12 +49,42 @@ const target = z
   .strict();
 export type LaunchTarget = z.infer<typeof target>;
 
+// Only explicitly public fields may flow into Nova user data.
+const image = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,255}$/);
+const bootstrap = z
+  .object({
+    controllerCa: z.string().refine(isAbsolute),
+    host: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$/),
+    ...transferSettings,
+    restoreCache: transferSettings.restoreCache.unwrap(),
+    images: z
+      .record(image, z.string().regex(/^sha256:[a-f0-9]{64}$/))
+      .refine(
+        (pins) =>
+          Object.keys(pins).length > 0 && Object.keys(pins).length <= 16,
+      ),
+    browserImage: image.optional(),
+    forward: z
+      .object({
+        directory: z.string().refine(isAbsolute),
+        network: label,
+        source: z.string().ip({ version: 'v4' }),
+        publicKey: z
+          .string()
+          .regex(/^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
 const common = z
   .object({
     deployment: label,
     authUrl: https,
     projectId: label,
     enrollmentUrl: https,
+    bootstrap: bootstrap.optional(),
     issuerCert: z.string().refine(isAbsolute),
     issuerKey: z.string().refine(isAbsolute),
     maxHourlyEur: rate,
@@ -101,6 +132,21 @@ export function targets(c: OpenStackSettings): LaunchTarget[] {
 }
 
 export const openstack = pool.superRefine((c, ctx) => {
+  if (c.bootstrap) {
+    const b = c.bootstrap;
+    if (b.browserImage && !Object.hasOwn(b.images, b.browserImage))
+      ctx.addIssue({ code: 'custom', message: 'Pin the browser image' });
+    if (
+      b.forward &&
+      (b.host !== 'localhost' ||
+        c.enrollmentUrl !==
+          'https://localhost:19444/api/v1/cluster/openstack/enroll')
+    )
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Forwarded workers require loopback enrollment',
+      });
+  }
   const options = targets(c);
   const seen = new Set<string>();
   for (const [i, option] of options.entries()) {

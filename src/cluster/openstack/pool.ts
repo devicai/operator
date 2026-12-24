@@ -1,3 +1,4 @@
+import { publishForward } from './bootstrap';
 import {
   ConflictException,
   ForbiddenException,
@@ -622,6 +623,18 @@ export class OpenStackPool {
       if (!overdue) {
         if (h.state !== 'booting') return;
         const server = await this.nova.get(h);
+        const forward = this.c.bootstrap?.forward;
+        if (
+          forward &&
+          server?.status === 'ACTIVE' &&
+          h.ticket &&
+          server.image &&
+          typeof server.image === 'object' &&
+          'id' in server.image &&
+          server.image.id === this.option(h).imageId
+        ) {
+          await publishForward(forward, server.id, h.ticket, server.addresses);
+        }
         if (server?.status !== 'ERROR') return;
       }
       // Neither booting nor joining has ever been allowed placement.

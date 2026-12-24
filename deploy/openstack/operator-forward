@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Supervise two loopback-only reverse SSH forwards per verified Nova grant."""
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+from pathlib import Path
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+
+
+def grant(path):
+    item = json.loads(path.read_text())
+    ip = ipaddress.IPv4Address(item["ip"])
+    if (not ip.is_global or ip.is_multicast or ip.is_reserved
+            or str(uuid.UUID(item["id"])) + ".json" != path.name
+            or len(bytes.fromhex(item["proof"])) != 32):
+        raise ValueError("Invalid grant")
+    return str(ip), path.stem, item["proof"]
+
+
+def verify(data, public, response):
+    _, instance, proof = data
+    expected = hashlib.sha256(f"{proof}/{instance}/{public}\n".encode()).hexdigest()
+    return hmac.compare_digest(response.strip(), expected + "  -")
+
+
+def output(*args):
+    return subprocess.check_output(args, timeout=10, text=True, stdin=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+
+
+def tunnel(data, identity, controller, stop):
+    ip, _, _ = data
+    # A key scan alone cannot authenticate a host. Do not bind a listener
+    # until the VM proves its cloud-init secret bound to this exact host key.
+    scan = output("ssh-keyscan", "-T", "4", "-t", "ed25519", ip)
+    address, kind, public = scan.split()
+    if address != ip or kind != "ssh-ed25519" or len(base64.b64decode(public, validate=True)) != 51:
+        raise ValueError("Invalid host key")
+    with tempfile.TemporaryDirectory() as tmp:
+        known = Path(tmp, "hosts")
+        known.write_text(scan)
+        ssh = ["ssh", "-F", "/dev/null", "-nT", "-i", identity, "-o", "BatchMode=yes",
+               "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+               "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"UserKnownHostsFile={known}",
+               "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+               "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "ConnectTimeout=6",
+               "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
+        target = "ubuntu@" + ip
+        if not verify(data, public, output(*ssh, target, "verify")):
+            raise ValueError("Unverified host")
+        if stop.is_set():
+            return
+        command = ssh + ["-N", "-o", "ExitOnForwardFailure=yes",
+                         "-R", f"127.0.0.1:9443:{controller}:9443",
+                         "-R", f"127.0.0.1:19444:{controller}:9444", target]
+        with subprocess.Popen(command, stderr=subprocess.DEVNULL) as proc:
+            try:
+                while proc.poll() is None and not stop.wait(0.5):
+                    pass
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+
+def supervise(data, identity, controller, stop):
+    while not stop.is_set():
+        try:
+            tunnel(data, identity, controller, stop)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass  # The worker may still be booting. Never print keys or grants.
+        if not stop.wait(2):
+            print("Retrying private worker connection", flush=True)
+
+
+def main(directory, identity, address):
+    os.umask(0o077)
+    controller = ipaddress.IPv4Address(address)
+    if not controller.is_private or controller.is_unspecified:
+        raise ValueError("Expected private controller address")
+    directory = Path(directory)
+    if directory.stat().st_mode & 0o077 or Path(identity).stat().st_mode & 0o077:
+        raise ValueError("Expected private directory and key")
+    running = {}
+    done = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    try:
+        while not done.is_set():
+            wanted = set()
+            for path in directory.glob("*.json"):
+                try:
+                    wanted.add(grant(path))
+                except (ValueError, OSError, KeyError, TypeError):
+                    continue
+            for key in list(running):
+                stop, thread = running[key]
+                if key not in wanted:
+                    stop.set()
+                if not thread.is_alive():
+                    del running[key]
+            for data in wanted - running.keys():
+                stop = threading.Event()
+                thread = threading.Thread(target=supervise, args=(data, identity, controller, stop))
+                running[data] = stop, thread
+                thread.start()
+            done.wait(1)
+    finally:
+        for stop, _ in running.values():
+            stop.set()
+        for _, thread in running.values():
+            thread.join()
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
