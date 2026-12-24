@@ -1,3 +1,5 @@
+import type { WorkerEmail } from '../email-config';
+import type { MailEvent } from '../worker-mailer';
 import { publishForward } from './bootstrap';
 import {
   ConflictException,
@@ -44,6 +46,7 @@ type State =
   | 'retrying'
   | Outcome;
 interface Host {
+  emailQueue?: MailEvent[];
   _id: string;
   deployment: string;
   project: string;
@@ -112,6 +115,7 @@ export class OpenStackPool {
     private readonly db: mongo.Db,
     private readonly runtime: ControllerRuntime,
     private readonly nova: Nova,
+    private readonly email?: Pick<WorkerEmail, 'started' | 'stopped'>,
   ) {
     this.options = targets(c);
     if (c.forecast) this.forecast = new DemandForecast(c.forecast);
@@ -222,10 +226,21 @@ export class OpenStackPool {
     return rows;
   }
   private async change(h: Host, values: Change) {
+    // Commit the notification with the state transition. A heartbeat loss or
+    // drain request is not a confirmed cloud removal.
+    const kind = values.state === 'ready' && values.joined && this.email?.started
+      ? 'started'
+      : values.state === 'removed' && h.joined && this.email?.stopped
+        ? 'stopped' : undefined;
+    const event: MailEvent | undefined = kind && {
+      kind, at: values.joined ?? values.ended ?? Date.now(),
+      due: Date.now(), attempts: 0, region: h.region,
+    };
     const updated = await this.hosts.findOneAndUpdate(
       { _id: h._id, state: h.state },
       {
         $set: values,
+        ...(event && { $push: { emailQueue: event } }),
         ...(values.state &&
           values.state !== 'booting' && { $unset: { ticket: '' as const } }),
       },

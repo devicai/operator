@@ -144,3 +144,34 @@ QA_AUTO_RETIRE=1 node test/integration/cluster/openstack.cjs
 The tests use the real API, TLS worker, Docker sandbox, Redis and MongoDB. They emulate Keystone, Nova, S3 and the host probes. The local test worker checks that Operator requested Sysbox and runs containers with local `runc`. The priority tests use a temporary MongoDB to check regional routing, deletion barriers, controller restarts, ambiguity and limits. The Docker runs exercise the flat configuration with manual retirement and the priority list with automatic retirement. Before production, verify the prepared image, actual Sysbox behavior, project permissions, network rules, cloud-init, a portable restore and billed deletion on a single isolated host.
 
 See [local preference, overflow and demand forecasts](local-first.md) for a controller sharing a host with a static worker.
+
+## Optional worker email
+
+Add this block inside the existing control plane configuration. Leave out `email` to disable delivery. The worker and standalone configurations reject this block.
+
+```yaml
+cluster:
+  role: control-plane
+  # Keep the existing TLS, worker, storage and provider settings.
+  email:
+    from: operator@example.org
+    to: [ops@example.org]
+    smtp:
+      host: smtp.example.org
+      port: 587
+      security: starttls
+      auth: true
+    started: true
+    stopped: true
+    capacity:
+      thresholdPercent: 80
+      rearmPercent: 75
+      sampleSeconds: 5
+```
+
+With authentication enabled, supply `OPERATOR_SMTP_USER` and `OPERATOR_SMTP_PASSWORD` in the controller environment only. Set `auth: false` for a trusted relay that authorizes by source. Use `security: tls` for implicit TLS (usually port 465) or `starttls` for a mandatory upgrade. Certificate validation stays on. Use the hostname on the certificate. Recipients receive blind copies. Restart the controller to apply configuration changes.
+
+- `started` and `stopped` default to true. A managed OpenStack worker produces one start event on admission and a stop event after Nova confirms removal of a previously admitted worker. A drain request, a heartbeat interruption, an unsuccessful boot and a controller restart do not count as lifecycle events.
+- Omit `capacity` to disable capacity messages. With the block enabled, the controller samples each connected worker, including static workers, every 5 seconds by default (range 1–300). These are scheduler reservations and allocations for slots, CPUs, memory and disk. A value of 80 means that any one of the four reaches 80% of that worker's configured capacity. Brief spikes between samples can be missed.
+- One notification covers the whole worker until every dimension falls to or below the reset percentage. By default the reset is five percentage points below the threshold, with a floor of zero. Losing contact does not reset an alert. The message includes the worker ID, UTC time and resource breakdown for capacity alerts. It excludes sandbox data.
+- The controller records lifecycle mail with the worker state transition in MongoDB. Capacity state and mail use `operator_worker_capacity`. Delivery runs independently of scheduling. Failed deliveries retry from 5 seconds to 15 minutes apart with a stable Message-ID. A partial failure retries only unaccepted recipients. A crash after SMTP accepts mail but before the acknowledgement is stored can result in duplicate delivery. The last 32 outstanding capacity events per worker are retained during a prolonged outage. Review pending queues before changing recipients.

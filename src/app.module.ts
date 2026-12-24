@@ -1,3 +1,4 @@
+import { WorkerMailer } from './cluster/worker-mailer';
 import { OpenStackController } from './cluster/openstack/openstack.controller';
 import { Global, Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
@@ -68,6 +69,7 @@ applyExtensions(SnapshotSchema, 'Snapshot', config.extensions.properties);
     McpProfileRepository,
     SnapshotRepository,
     ResourceUsageService,
+    ...(config.cluster?.role === 'control-plane' && config.cluster.email ? [WorkerMailer] : []),
   ],
   exports: [
     MongooseModule,
