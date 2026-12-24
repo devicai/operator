@@ -1,3 +1,4 @@
+import { transferSettings } from './transfer-settings';
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
@@ -39,23 +40,7 @@ const cluster = z.discriminatedUnion('role', [
       host: z.string().min(1),
       volume: file,
       draining: z.boolean().default(false),
-      directS3: z.object({
-        // Exact bucket URL, optionally narrowed to an object prefix.
-        baseUrl: z.string().url().refine((value) => {
-          const u = new URL(value);
-          return u.protocol === 'https:' && !u.username && !u.password &&
-            !u.search && !u.hash && u.pathname.endsWith('/');
-        }),
-        maxMib: positive.max(1048576),
-        maxExpandedMib: positive.max(1048576).default(16384),
-      }).strict().optional(),
-      restoreCache: z
-        .object({
-          maxMib: positive,
-          maxEntries: positive.max(256).default(16),
-        })
-        .strict()
-        .optional(),
+      ...transferSettings,
       capacity,
     })
     .strict(),
@@ -145,6 +130,8 @@ export function validateCluster(config: ModuleConfig) {
     if (c.openstack?.forecast && (!c.openstack.auto || !c.workers.length))
       throw Error('Forecast requires automatic scaling with static workers');
     if (c.openstack) {
+      if (c.openstack.bootstrap?.forward && c.port !== 9443)
+        throw Error('Forwarded workers require cluster port 9443');
       if (
         !s?.s3?.enabled ||
         targets(c.openstack).some(

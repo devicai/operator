@@ -1,3 +1,4 @@
+import { prepare, userData, revokeForward } from './bootstrap';
 import { z } from 'zod';
 import type { LaunchTarget, OpenStackSettings } from './settings';
 
@@ -9,6 +10,7 @@ const server = z.object({
   metadata: z.record(z.string(), z.string()),
   // Nova may omit the image on failed builds. Cleanup still uses UUID and tags.
   image: z.unknown().optional(),
+  addresses: z.unknown().optional(),
 });
 type Server = z.infer<typeof server>;
 const token = z.object({
@@ -86,7 +88,11 @@ export class Nova {
   constructor(
     private readonly c: OpenStackSettings,
     private readonly auth: ReturnType<typeof identity>,
-  ) {}
+  ) {
+    if (c.bootstrap) this.prepared = prepare(c.bootstrap);
+  }
+
+  private readonly prepared?: ReturnType<typeof prepare>;
 
   private async authenticate() {
     if (this.session && this.session.expires > Date.now() + 60000)
@@ -182,24 +188,6 @@ export class Nova {
 
   async create(m: Machine, secret: string, option: LaunchTarget) {
     if (m.region !== option.region) throw Error('Unexpected launch region');
-    // The image contains the bootstrap program and trusts the enrollment endpoint.
-    const path = '/run/operator-enroll.json';
-    const userData =
-      '#cloud-config\n' +
-      JSON.stringify({
-        write_files: [
-          {
-            path,
-            permissions: '0600',
-            content: JSON.stringify({
-              worker: m._id,
-              secret,
-              url: this.c.enrollmentUrl,
-            }),
-          },
-        ],
-        runcmd: [['/usr/local/sbin/operator-enroll', path]],
-      });
     const data = await this.request(option.region, '/servers', 'POST', {
       server: {
         name: m._id,
@@ -208,7 +196,7 @@ export class Nova {
         networks: [{ uuid: option.networkId }],
         security_groups: [{ name: option.securityGroup }],
         metadata: this.tags(m),
-        user_data: Buffer.from(userData).toString('base64'),
+        user_data: userData(this.c, m._id, secret, this.prepared),
       },
     });
     return z.object({ server: z.object({ id: uuid }) }).parse(data).server.id;
@@ -239,8 +227,13 @@ export class Nova {
   }
 
   async destroy(m: Machine) {
-    if (!(await this.get(m))) return 'absent';
-    await this.request(m.region, '/servers/' + m.serverId, 'DELETE');
-    return 'deleting';
+    const server = await this.get(m);
+    // A grant filesystem failure must never prevent removal of a verified
+    // idle server. Reconcile any remaining grant even after Nova returns 404.
+    if (server)
+      await this.request(m.region, '/servers/' + m.serverId, 'DELETE');
+    if (this.c.bootstrap?.forward)
+      await revokeForward(this.c.bootstrap.forward, uuid.parse(m.serverId));
+    return server ? 'deleting' : 'absent';
   }
 }

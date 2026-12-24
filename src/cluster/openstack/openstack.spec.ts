@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import timers from 'node:timers/promises';
 import type { Request } from 'express';
 import { ControllerRuntime } from '../controller';
 import { validateCluster } from '../config';
@@ -117,6 +118,14 @@ it('only signals eligible unpinned capacity misses, never a local snapshot opera
 
 it('honours opt-in waits and stops admission on HTTP disconnect', async () => {
   jest.useFakeTimers();
+  // Node's promise timers can bypass the Jest clock. Exercise both admission
+  // waits on the same virtual clock, including the disconnect between retries.
+  const pause = jest
+    .spyOn(timers, 'setTimeout')
+    .mockImplementation(
+      (delay, value) =>
+        new Promise((resolve) => setTimeout(() => resolve(value), delay)),
+    );
   const req = {
     headers: { prefer: 'wait=30' },
     res: { destroyed: false, setHeader: jest.fn() },
@@ -136,6 +145,7 @@ it('honours opt-in waits and stops admission on HTTP disconnect', async () => {
   await jest.advanceTimersByTimeAsync(5000);
   await rejected;
   expect(closed).toHaveBeenCalledTimes(1);
+  expect(pause.mock.calls.map(([ms]) => ms)).toEqual([2000, 2000]);
   const failed = jest.fn().mockRejectedValue(Error('different failure'));
   await expect(withCapacityWait(req, failed)).rejects.toThrow(
     /different failure/,

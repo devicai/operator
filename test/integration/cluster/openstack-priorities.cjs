@@ -169,6 +169,7 @@ function lab(t, responses, overrides = {}) {
     return pool;
   }
   return {
+    db,
     pool: restart(),
     restart,
     runtime,
@@ -431,3 +432,125 @@ for (const mode of ['observe', 'proactive']) {
     assert.equal(posts.length, 1);
   });
 }
+
+test('a pending S3 publication blocks drain across a controller restart, even after the slot clears', async (t) => {
+  const { db, pool, runtime, restart, instances, deletes } = lab(t, ['ACTIVE']);
+  const worker = await pool.create(randomUUID());
+  const volume = randomUUID();
+  const box = randomUUID();
+  const snapshot = randomUUID();
+  const heartbeat = { id: worker.id, used: { slots: 0 }, draining: true };
+  runtime.workers = runtime.prewarmInventory = () => [heartbeat];
+  runtime.authorize = () => {};
+  let empty = false;
+  runtime.confirmEmpty = async (id, disk) => {
+    assert.equal(id, worker.id);
+    assert.equal(disk, volume);
+    return empty;
+  };
+  await db
+    .collection('operator_openstack_workers')
+    .updateOne(
+      { _id: worker.id },
+      { $set: { state: 'ready', volume, joined: Date.now() } },
+    );
+  await db.collection('sandboxes').insertOne({
+    sandboxId: box,
+    status: 'stopped',
+    metadata: { workerId: worker.id },
+  });
+  await db.collection('snapshots').insertOne({
+    snapshotId: snapshot,
+    saveState: 'saving',
+    pendingSave: { sandbox: box },
+  });
+  await pool.drain(worker.id);
+  await pool.stop();
+  const resumed = restart();
+  const state = async () => (await resumed.status()).workers[0];
+  await resumed.reconcile();
+  assert.equal((await state()).state, 'draining');
+  assert.match((await state()).blocked, /saves/);
+  assert.equal(deletes.length, 0);
+  await db
+    .collection('snapshots')
+    .updateOne(
+      { snapshotId: snapshot },
+      { $set: { saveState: 'idle' }, $unset: { pendingSave: '' } },
+    );
+  await resumed.reconcile();
+  assert.equal((await state()).state, 'draining');
+  assert.equal(deletes.length, 0);
+  empty = true;
+  await resumed.reconcile();
+  assert.deepEqual(deletes, [['GRA11', worker.serverId]]);
+  instances.clear();
+  await resumed.reconcile();
+  assert.equal((await state()).state, 'removed');
+});
+
+test('only an owned ACTIVE server with the selected image receives a private forward grant', async (t) => {
+  const { execFileSync } = require('node:child_process');
+  const { existsSync, readFileSync } = require('node:fs');
+  const directory = mkdtempSync(join(dir, 'grants-'));
+  const controllerCa = join(directory, 'ca.pem');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '1',
+      '-subj',
+      '/CN=test',
+      '-addext',
+      'basicConstraints=critical,CA:TRUE',
+      '-keyout',
+      join(directory, 'key'),
+      '-out',
+      controllerCa,
+    ],
+    { stdio: 'ignore' },
+  );
+  const { pool, instances, posts } = lab(t, ['BUILD'], {
+    enrollmentUrl: 'https://localhost:19444/api/v1/cluster/openstack/enroll',
+    bootstrap: {
+      controllerCa,
+      host: 'localhost',
+      restoreCache: { maxMib: 128 },
+      images: { 'node:24': 'sha256:' + '1'.repeat(64) },
+      forward: {
+        directory,
+        network: 'ext',
+        source: '192.0.2.1',
+        publicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI' + 'a'.repeat(43),
+      },
+    },
+  });
+  const worker = await pool.create(randomUUID());
+  const grant = join(directory, worker.serverId + '.json');
+  const instance = instances.get(worker.serverId);
+  instance.addresses = { ext: [{ addr: '8.8.8.8', version: 4 }] };
+  await pool.reconcile();
+  assert.equal(existsSync(grant), false);
+  instance.status = 'ACTIVE';
+  instance.image.id = randomUUID();
+  await pool.reconcile();
+  assert.equal(existsSync(grant), false);
+  instance.image.id = first.imageId;
+  const nonce = instance.metadata.operator_nonce;
+  instance.metadata.operator_nonce = randomUUID();
+  await pool.reconcile();
+  assert.equal(existsSync(grant), false);
+  instance.metadata.operator_nonce = nonce;
+  await pool.reconcile();
+  const data = readFileSync(grant, 'utf8');
+  assert.equal(data.includes(posts[0].ticket), false);
+  assert.equal(JSON.parse(data).id, worker.serverId);
+  instance.status = 'ERROR';
+  await pool.reconcile();
+  assert.equal(existsSync(grant), false);
+});
