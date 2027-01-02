@@ -174,10 +174,6 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     this.docker = new Docker({
       socketPath: docker?.socketPath ?? '/var/run/docker.sock',
     });
-    if (hasFilesystemCapture) {
-      const capture = new DockerCapture(this.docker);
-      this.captureFilesystem = capture.capture.bind(capture);
-    }
     this.runtime = docker?.runtime ?? 'sysbox-runc';
     this.defaultNetwork = docker?.network ?? 'bridge';
     this.hardening = {
@@ -204,6 +200,20 @@ export class DockerRuntimeProvider implements RuntimeProvider {
     this.seccompOpt = this.resolveSeccompOpt(this.hardening.seccompProfile);
     this.ingressEnabled = Boolean(config.ingress?.enabled);
     this.selfContainerId = detectSelfContainerId(this.logger);
+    if (!hasFilesystemCapture) return;
+    const capture = new DockerCapture(this.docker);
+    this.captureFilesystem = capture.capture.bind(capture);
+    const browser = config.browser?.image;
+    if (browser && process.env.OPERATOR_BROWSER_PREWARM !== '0') {
+      const started = Date.now();
+      void capture.warmBrowser(browser, {
+        cleanup: config.snapshots?.cleanup ?? 'conservative',
+        extra: config.snapshots?.excludePaths,
+      }).then(
+        () => this.logger.log(`Browser base indexed in ${Date.now() - started}ms`),
+        () => this.logger.warn('Browser index unavailable. Capture will retry on demand.'),
+      );
+    }
   }
 
   /**
