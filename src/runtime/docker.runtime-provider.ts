@@ -1275,6 +1275,53 @@ class DockerSandbox implements RuntimeSandbox {
     };
   }
 
+  // Non-root tar extraction creates downloads as the terminal user. Recreate
+  // only direct, regular shared files under the isolated browser identity.
+  // Never run tar, a shell, or guest-supplied code as that identity.
+  async restoreDownloads(names: string[]) {
+    if (!Array.isArray(names) || names.length > 1024 || names.some(name =>
+      typeof name !== 'string' || !/^[\w. -]{1,255}$/.test(name) || name === '.' || name === '..'))
+      throw Error('Invalid browser download list');
+    const options = await this.browserExecOptions();
+    const input = Buffer.from(JSON.stringify(names.map(name => [
+      '/workspace/' + name, '/workspace/.devic-runtime-' + randomUUID(),
+    ])));
+    const run = async (browser: boolean, body: string) => {
+      const code = `
+        const fs = require('node:fs'), c = fs.constants;
+        for (const [file, tmp] of JSON.parse(fs.readFileSync(0))) {
+          ${body}
+        }
+      `;
+      const result = await this.execRaw('', { input, browserOptions: {
+        ...options, User: browser ? '18081:18080' : '1000:18080',
+        Cmd: ['/usr/bin/env', '-i', '/usr/local/bin/node', '-e', code],
+      } });
+      if (result.code !== 0) throw Error('Browser download restore failed');
+    };
+    await run(false, `
+      const s = fs.lstatSync(file);
+      if (!s.isFile() || s.uid !== 1000 || s.gid !== 18080 ||
+          s.nlink !== 1 || (s.mode & 0o7777) !== 0o660) process.exit(1);
+      fs.renameSync(file, tmp);
+    `);
+    await run(true, `
+      const src = fs.openSync(tmp, c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK);
+      const s = fs.fstatSync(src);
+      if (!s.isFile() || s.uid !== 1000 || s.nlink !== 1) process.exit(1);
+      const dst = fs.openSync(file, 'wx', 0o600);
+      const buf = Buffer.alloc(65536);
+      let n;
+      while ((n = fs.readSync(src, buf)) > 0) {
+        if (fs.writeSync(dst, buf, 0, n) !== n) process.exit(1);
+      }
+      fs.fchmodSync(dst, 0o660);
+      fs.closeSync(dst);
+      fs.closeSync(src);
+    `);
+    await run(false, 'fs.unlinkSync(tmp);');
+  }
+
   async browserStream(request: BrowserStreamRequest, signal: AbortSignal) {
     const options = await this.browserExecOptions(true);
     const exec = await this.container.exec({

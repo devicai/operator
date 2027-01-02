@@ -24,6 +24,7 @@ export interface RecoveryGeneration {
   scope?: string;
   compression?: string;
   deletes: string[];
+  fullCapture?: Record<string, unknown>;
   cwd?: string;
   verified: boolean;
 }
@@ -52,6 +53,7 @@ function generation(snapshot: SnapshotDocument): RecoveryGeneration {
     workdir: snapshot.workdir,
     compression: snapshot.compression,
     deletes: snapshot.metadata?.deletes ?? [],
+    fullCapture: snapshot.metadata?.fullCapture,
     cwd: snapshot.metadata?.currentCwd,
     verified: snapshot.verifiedRestoreVersion === version,
   };
@@ -210,6 +212,7 @@ export class SnapshotJournal {
           compression: prev.compression ?? 'gzip',
           sizeBytes: prev.artifact.size,
           'metadata.deletes': prev.deletes,
+          ...(prev.fullCapture && { 'metadata.fullCapture': prev.fullCapture }),
           'metadata.currentCwd': prev.cwd ?? null,
           'metadata.rolledBackFrom': prev.version,
           lastCommittedSaveId: randomUUID(),
@@ -217,7 +220,7 @@ export class SnapshotJournal {
           verifiedRestoreVersion: prev.verified ? expected + 1 : null,
         },
         $inc: { persistVersion: 1 },
-        $unset: { 'metadata.fullCapture': '' },
+        ...(!prev.fullCapture && { $unset: { 'metadata.fullCapture': '' } }),
       } as any,
       scope,
     );

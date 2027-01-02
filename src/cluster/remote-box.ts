@@ -40,6 +40,9 @@ export class RemoteBox implements RuntimeSandbox {
   exec(command: string) {
     return this.link.rpc<ExecResult>('exec', { name: this.name, command });
   }
+  async restoreDownloads(names: string[]) {
+    await this.link.rpc('restore-downloads', { name: this.name, names });
+  }
   diff() {
     return this.link.rpc<FsChange[]>('diff', { name: this.name });
   }

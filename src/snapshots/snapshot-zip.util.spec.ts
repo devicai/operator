@@ -7,7 +7,7 @@ import * as tar from 'tar-stream';
 import * as yazl from 'yazl';
 import * as yauzl from 'yauzl';
 import {
-  tarballToZipStream,
+  legacyBrowserDownloads, tarballToZipStream,
   zipToTarGz,
   isUnsafeZipEntryName,
 } from './snapshot-zip.util';
@@ -191,4 +191,17 @@ it.each([{ bytes: 2, entries: 10 }, { bytes: 100, entries: 1 }])('bounds ZIP exp
   zip.end();
   await pipeline(zip.outputStream, createWriteStream(zipPath));
   await expect(zipToTarGz(zipPath, join(workDir, 'result.tar.gz'), limits)).rejects.toThrow('expanded snapshot limits');
+});
+
+it('recovers only direct shared browser downloads from legacy tar headers', async () => {
+  const file = join(workDir, 'browser.tar.gz');
+  const pack = tar.pack();
+  const owner = { uid: 18081, gid: 18080, mode: 0o660 };
+  pack.entry({ ...owner, name: './workspace/document.pdf' }, 'download');
+  pack.entry({ ...owner, name: 'workspace/nested/file' }, 'nested');
+  pack.entry({ ...owner, name: 'workspace/plain', uid: 1000 }, 'terminal');
+  pack.entry({ ...owner, name: 'workspace/link', type: 'symlink', linkname: 'plain' });
+  pack.finalize();
+  await pipeline(pack, zlib.createGzip(), createWriteStream(file));
+  expect(await legacyBrowserDownloads(file, 'gzip')).toEqual(['document.pdf']);
 });

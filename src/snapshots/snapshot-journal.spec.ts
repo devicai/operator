@@ -117,3 +117,18 @@ it('leaves referenced, leased and recent artifacts untouched', async () => {
     repo.updateOne.mock.calls[0][1].$pull.retiredArtifacts.artifact.key,
   ).toBe('obsolete');
 });
+
+it('swaps browser download ownership with the recovery generation', async () => {
+  const { repo, journal } = setup();
+  repo.updateOne.mockResolvedValue({});
+  const old = { downloads: ['first'] };
+  const current = { downloads: ['second'] };
+  await journal.rollback({
+    ...doc, metadata: { fullCapture: current },
+    recoveryGeneration: { artifact, fullCapture: old, deletes: [] },
+  }, 1, {});
+  const update = repo.updateOne.mock.calls[0][1];
+  expect(update.$set['metadata.fullCapture']).toEqual(old);
+  expect(update.$set.recoveryGeneration.fullCapture).toEqual(current);
+  expect(update.$unset).toBeUndefined();
+});
