@@ -89,14 +89,14 @@ Remote mode requires `commitLive: false` so a successful save always has a porta
 
 ### Portable full snapshots
 
-The Docker image includes a Go helper for full snapshots of non-browser sandboxes. When developing from source, build it for the machine running Operator and restart the service.
+The Docker image includes a Go helper for full snapshots, including isolated browser sessions. When developing from source, build it for the machine running Operator and restart the service.
 
 ```sh
 mkdir -p bin
 (cd native/snapshot && go test ./... && go build -o ../../bin/operator-snapshot .)
 ```
 
-The worker freezes a running container for its Docker commit and compares stopped exports against the original base image. No application is started in the export containers. Plan for a scan of the merged filesystem, worker-side compression, a bounded in-memory base index and scratch space for one large file per export. Keep the original base available. External volumes, unsupported entry types or attributes, and incomplete streams fail the capture. The export currently accepts up to 32 GiB of tar input, 500,000 included entries and 20,000 deletions. The existing exclusions for volatile paths and configured caches apply. Workdir, browser and older worker captures still use the guest tools. A worker reporting support must complete the export or report an error.
+The worker freezes a running container for its Docker commit and compares stopped exports against the original base image. No application is started in the export containers. Plan for a scan of the merged filesystem, worker-side compression, a bounded in-memory base index and scratch space for one large file per export. Keep the original base available. External volumes, unsupported entry types or attributes, and incomplete streams fail the capture. The export currently accepts up to 32 GiB of tar input, 500,000 included entries and 20,000 deletions. The existing exclusions for volatile paths and configured caches apply. Workdir captures still use guest tools. Browser full snapshots require a rebuilt native helper on the worker. Update workers before controllers. The only allowed browser mount is the private tmpfs at `/run/devic-browser`. Neither the Docker commit nor the archive includes its contents. A restore recreates regular browser downloads in `/workspace` under the browser UID with no additional capabilities. A worker reporting support must complete the export or report an error.
 
 A successful local commit makes the new image available immediately. While `tarballVersion` trails `persistVersion`, keep the image and its base on this host. Do not run external image pruning during this period. For pre-commit records without a tarball version, the original archive is current. The standalone service checks for interrupted exports at startup and every 30 seconds. Failures back off to one hour. Alert on `archiveState=recovery_required` after three failures and check image identity, available storage, unsupported metadata and the original base before retrying. Automatic attempts continue. The current file and one previous local generation can coexist, so allow space for both and the next capture.
 

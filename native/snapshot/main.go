@@ -23,7 +23,10 @@ const maxEntries = 500000
 const maxBytes = int64(32 << 30)
 const memoryFile = 1 << 20
 
-type filter struct{ Prefixes, Segments, Subpaths []string }
+type filter struct {
+	Prefixes, Segments, Subpaths []string
+	Browser                      bool
+}
 
 func (f filter) skip(n string) bool {
 	for _, p := range f.Prefixes {
@@ -58,9 +61,11 @@ type entry struct {
 }
 type index map[string]entry
 type report struct {
-	Changed  int      `json:"changed"`
-	Excluded int      `json:"excluded"`
-	Deletes  []string `json:"deletes"`
+	Browser   bool     `json:"browser,omitempty"`
+	Downloads []string `json:"downloads,omitempty"`
+	Changed   int      `json:"changed"`
+	Excluded  int      `json:"excluded"`
+	Deletes   []string `json:"deletes"`
 }
 
 // Only files with matching metadata need to be held while checking their
@@ -135,7 +140,7 @@ func (m index) add(tw *tar.Writer, h *tar.Header, reader io.Reader, n string) (b
 }
 
 func scan(input io.Reader, m index, tw *tar.Writer, f filter) (report, error) {
-	var r = report{Deletes: []string{}}
+	var r = report{Deletes: []string{}, Browser: f.Browser}
 	// archive/tar accepts an EOF without either footer block. Require both,
 	// even if the last member on a disconnected stream happened to be whole.
 	src := &io.LimitedReader{R: input, N: maxBytes + 1}
@@ -189,11 +194,27 @@ func scan(input io.Reader, m index, tw *tar.Writer, f filter) (report, error) {
 			directories = append(directories, h)
 			continue
 		}
+		// Immutable system hard links cannot be recreated by the non-root
+		// browser user. Only omit exact links to the same trusted base target.
+		if f.Browser && tw != nil && h.Typeflag == tar.TypeLink && h.Uid == 0 {
+			old, ok := m[n]
+			if !ok || old.Kind != tar.TypeLink || old.Link != h.Linkname || old.UID != h.Uid || old.GID != h.Gid || old.Mode != h.Mode {
+				return r, errors.New("unexpected browser system link")
+			}
+			delete(m, n)
+			continue
+		}
 		added, err := m.add(tw, h, tr, n)
 		if err != nil {
 			return r, err
 		}
 		if added {
+			if f.Browser && h.Uid == 18081 {
+				if path.Dir(n) != "/workspace" || h.Typeflag != tar.TypeReg || h.Gid != 18080 || h.Mode != 0660 || !utf8.ValidString(n) || len(r.Downloads) >= 1024 {
+					return r, errors.New("unsupported browser download")
+				}
+				r.Downloads = append(r.Downloads, path.Base(n))
+			}
 			r.Changed++
 		}
 	}
