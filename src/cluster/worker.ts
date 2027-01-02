@@ -544,6 +544,10 @@ class Worker {
         await box.detach();
         await this.runtime.detachLocal(name);
         return reply(stream);
+      case 'restore-downloads':
+        if (!box.restoreDownloads) throw Error('Browser download restore unavailable');
+        await box.restoreDownloads(args.names);
+        return reply(stream);
       case 'diff':
         return reply(stream, await box.diff());
       case 'exec':
