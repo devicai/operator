@@ -229,6 +229,7 @@ export interface RuntimeSandbox {
    * DockerSandbox.diff() / sysbox-diff.util.
    */
   diff(): Promise<FsChange[]>;
+  restoreDownloads?(names: string[]): Promise<void>;
 
   /** Streaming command for interactive use (terminal gateway). */
   execStream(command: string): Promise<ExecStream>;

@@ -122,3 +122,39 @@ func TestHardLinkCopyUp(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserIsolation(t *testing.T) {
+	var data, out bytes.Buffer
+	writer := tar.NewWriter(&data)
+	for _, name := range []string{"run/devic-browser/profile", "workspace/download"} {
+		h := tar.Header{Name: name, Uid: 18081, Gid: 18080, Mode: 0660, Size: 1, Typeflag: tar.TypeReg}
+		if err := writer.WriteHeader(&h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dst := tar.NewWriter(&out)
+	r, err := scan(&data, index{}, dst, filter{Browser: true, Prefixes: []string{"/run"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Browser || len(r.Downloads) != 1 || r.Downloads[0] != "download" {
+		t.Fatal(r)
+	}
+	tr := tar.NewReader(&out)
+	h, err := tr.Next()
+	if err != nil || h.Name != "workspace/download" || h.Uid != 18081 || h.Gid != 18080 || h.Mode != 0660 {
+		t.Fatal(h, err)
+	}
+	if _, err := tr.Next(); err != io.EOF {
+		t.Fatal("extra browser data")
+	}
+}

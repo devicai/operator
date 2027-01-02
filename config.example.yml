@@ -369,6 +369,9 @@ ingress:
 # To admit sandboxes created with browserEnabled: true, set this to the
 # protected image built from browser/Dockerfile and admit it under docker.images.
 browser:
+  # Docker indexes this local image in the background on startup. Set the
+  # environment variable OPERATOR_BROWSER_PREWARM=0 to index on first capture.
+  # Each runtime exports one filesystem at a time. Indexes live in memory.
   image: ${OPERATOR_WORKSPACE_BROWSER_IMAGE:-}
 
 mcp:

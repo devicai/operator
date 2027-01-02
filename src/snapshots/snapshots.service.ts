@@ -53,7 +53,7 @@ import { RestoreSnapshotDto } from './dto/restore-snapshot.dto';
 import { ImportSnapshotDto } from './dto/import-snapshot.dto';
 import { UpdateSnapshotDto } from './dto/update-snapshot.dto';
 import { validateStartCommand } from './start-command.validation';
-import { tarballToZipStream, zipToTarGz } from './snapshot-zip.util';
+import { legacyBrowserDownloads, tarballToZipStream, zipToTarGz } from './snapshot-zip.util';
 import { Readable } from 'stream';
 import { ResourceUsageService } from '../providers/resource-usage.service';
 import {
@@ -456,6 +456,13 @@ export class SnapshotsService implements OnModuleInit {
         codec,
         (snapshot.metadata?.deletes as string[]) ?? [],
       );
+      const downloads = snapshot.metadata?.fullCapture?.downloads ??
+        (snapshot.browserEnabled && typeof onDiskPath === 'string'
+          ? await legacyBrowserDownloads(onDiskPath, codec) : undefined);
+      if (snapshot.browserEnabled && downloads?.length) {
+        if (!sandbox.restoreDownloads) throw Error('Browser download restore unavailable');
+        await sandbox.restoreDownloads(downloads);
+      }
     } else {
       await this.restoreWorkdir(
         sandbox,
@@ -856,7 +863,7 @@ export class SnapshotsService implements OnModuleInit {
           sandboxDoc.workdir,
           snapshotId,
           codec,
-          tmpPath, attempt, !sandboxDoc.browserEnabled,
+          tmpPath, attempt, sandboxDoc.browserEnabled ? 'browser' : 'native',
         );
         deletes = result.deletes;
         captureMeta = result.stats;
@@ -1257,7 +1264,9 @@ export class SnapshotsService implements OnModuleInit {
     let directStarted = 0;
     const blob = snapshot.remoteArtifact;
     const codec = snapshot.compression ?? 'gzip';
-    if (allocation && snapshot.saveState !== SnapshotSaveState.SAVING &&
+    // Legacy browser archives need a seekable copy for owner recovery.
+    if (allocation && (!snapshot.browserEnabled || snapshot.metadata?.fullCapture?.downloads) &&
+        snapshot.saveState !== SnapshotSaveState.SAVING &&
         this.config.snapshots?.s3?.directWorkerDownload && blob &&
         !blob.pin && (codec === 'gzip' || (codec === 'zstd' && restoreScope === 'full'))) {
       startup.directObject = { size: blob.size, sha256: blob.sha256, codec };
@@ -2086,7 +2095,7 @@ export class SnapshotsService implements OnModuleInit {
           sandboxDoc.workdir,
           sandboxDoc.sandboxId,
           codec,
-          tmpPath, attempt, !sandboxDoc.browserEnabled,
+          tmpPath, attempt, sandboxDoc.browserEnabled ? 'browser' : 'native',
         );
         deletes = result.deletes;
         captureMeta = result.stats;
@@ -2706,11 +2715,11 @@ export class SnapshotsService implements OnModuleInit {
   }
 
   private captureResult(report: import('../runtime/filesystem-capture').CaptureReport, codec: Codec) {
-    return { deletes: report.deletes, stats: { changed: report.changed,
+    return { deletes: report.deletes, stats: { ...(report.browser && { downloads: report.downloads ?? [] }), changed: report.changed,
       excluded: report.excluded, deleted: report.deletes.length, where: 'docker-export', codec } };
   }
 
-  // Prefer a stopped Docker export. Older runtimes and browser sessions
+  // Prefer a stopped Docker export. Older non-browser runtimes
   // use the guest manifest and tar pipeline below.
   private async captureFullToHost(
     sandbox: RuntimeSandbox,
@@ -2719,16 +2728,20 @@ export class SnapshotsService implements OnModuleInit {
     codec: Codec,
     hostPath: string,
     attempt?: CaptureAttempt,
-    workerCapture = false,
+    workerCapture?: 'browser' | 'native',
   ): Promise<{ deletes: string[]; stats: Record<string, any> }> {
     if (workerCapture && this.runtime.captureFilesystem) {
       const report = await this.runtime.captureFilesystem(
-        { container: sandbox.name }, this.captureOptions(codec), hostPath, attempt,
+        { container: sandbox.name },
+        { ...this.captureOptions(codec), ...(workerCapture === 'browser' && { browser: true }) },
+        hostPath, attempt,
       );
       // Only a peer without the capability may decline. An export error must
       // never fall through to a less complete manifest walk.
       if (report) return this.captureResult(report, codec);
     }
+    // A non-root walk cannot inventory protected system directories.
+    if (workerCapture === 'browser') throw Error('Browser filesystem export unavailable');
     const cleanup = this.config.snapshots?.cleanup ?? 'conservative';
     const isExcluded = buildExcludeMatcher({
       cleanup,

@@ -190,3 +190,23 @@ export async function zipToTarGz(
   }
   return { files };
 }
+
+// Old full browser archives carry ownership in tar headers only. Read
+// metadata without extracting any path or buffering the file bodies.
+export async function legacyBrowserDownloads(file: string, codec: Codec) {
+  const names: string[] = [];
+  const extract = tar.extract();
+  extract.on('entry', (header, stream, next) => {
+    const name = normalizeTarEntryName(header.name);
+    if (header.type === 'file' && header.uid === 18081 && header.gid === 18080 &&
+        header.mode === 0o660 && /^workspace\/[\w. -]{1,255}$/.test(name)) {
+      if (names.length >= 1024) return extract.destroy(Error('Too many browser downloads'));
+      names.push(name.slice('workspace/'.length));
+    }
+    stream.on('end', next);
+    stream.resume();
+  });
+  const decode = codec === 'zstd' ? zlib.createZstdDecompress() : zlib.createGunzip();
+  await pipeline(createReadStream(file), decode, extract);
+  return names;
+}
