@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import Docker from 'dockerode';
 import { spawn } from 'node:child_process';
 import { existsSync, createWriteStream } from 'node:fs';
@@ -17,6 +18,7 @@ const helper = join(__dirname, '../../bin/operator-snapshot');
 export const hasFilesystemCapture = existsSync(helper);
 export const captureOptions = z
   .object({
+    browser: z.literal(true).optional(),
     codec: z.enum(['gzip', 'zstd']),
     cleanup: z.enum(['none', 'conservative', 'aggressive']),
     extra: z.array(z.string().max(4096)).optional(),
@@ -25,6 +27,10 @@ export const captureOptions = z
 export type CaptureOptions = z.infer<typeof captureOptions>;
 export const captureReport = z
   .object({
+    browser: z.literal(true).optional(),
+    downloads: z.array(z.string().regex(/^[\w. -]{1,255}$/).refine(
+      name => name !== '.' && name !== '..',
+    )).max(1024).optional(),
     changed: z.number().int().nonnegative(),
     excluded: z.number().int().nonnegative(),
     deletes: z.array(z.string().refine(isSafeDeletePath)).max(20000),
@@ -91,9 +97,13 @@ async function processExport(
     });
     const done = new Promise<void>((ok, fail) => {
       proc.once('error', fail);
-      proc.once('exit', (code) =>
-        code === 0 ? ok() : fail(Error('Incomplete filesystem export')),
-      );
+      proc.once('exit', (code, signal) => {
+        if (code === 0) return ok();
+        const category = signal ? 'terminated' : 'invalid-or-incomplete';
+        const message = `Filesystem export stage=${base ? 'live' : 'base'} category=${category} exit=${code ?? signal}`;
+        Logger.error(message, 'DockerCapture');
+        fail(Error(message));
+      });
     });
     const meter = measureBlob();
     try {
@@ -130,6 +140,20 @@ async function processExport(
   }
 }
 
+// Docker commit excludes mounted data. Permit only the private browser
+// tmpfs, which Docker may report in HostConfig alone. Both exports also
+// prune /run. Never start the temporary image or execute a guest tool.
+export function validCaptureIsolation(info: Docker.ContainerInspectInfo, browser: boolean) {
+  const identity = info.Config.Labels?.['devic-sandbox.browser'];
+  if (!browser) return !identity && !info.Mounts?.length;
+  const profile = '/run/devic-browser';
+  const tmpfs = info.HostConfig.Tmpfs ?? {};
+  return identity === 'isolated-v1' && info.Config.User === '1000:18080' &&
+    Object.keys(tmpfs).length === 1 &&
+    tmpfs[profile] === 'rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=18081,gid=18080' &&
+    info.Mounts.every(m => m.Type === 'tmpfs' && m.Destination === profile);
+}
+
 export class DockerCapture {
   private readonly indexes = new Map<string, Promise<Buffer>>();
   constructor(private readonly docker: Docker) {}
@@ -142,7 +166,7 @@ export class DockerCapture {
     const options = captureOptions.parse(opt);
     const filters = captureFilters(options);
     filters.prefixes.push(...MANIFEST_PRUNE_PATHS);
-    const filter = JSON.stringify(filters);
+    const filter = JSON.stringify({ ...filters, browser: options.browser });
     const docker = this.docker;
     let temporary: string | undefined;
     try {
@@ -154,8 +178,7 @@ export class DockerCapture {
         if (
           labels?.['devic-sandbox.managed'] !== 'true' ||
           labels['devic-sandbox.name'] !== source.container ||
-          labels['devic-sandbox.browser'] ||
-          info.Mounts?.length
+          !validCaptureIsolation(info, options.browser === true)
         )
           throw Error('Unsupported live capture source');
         baseRef = labels['devic-sandbox.diff-baseline'] || info.Image;
@@ -214,10 +237,20 @@ export class DockerCapture {
           options,
           attempt,
         );
-        return captureReport.parse(JSON.parse(data.toString()));
+        const report = captureReport.parse(JSON.parse(data.toString()));
+        if (options.browser && !report.browser) throw Error('Unsupported browser helper');
+        return report;
       } finally {
         destStream.destroy();
       }
+    } catch (error) {
+      if (!options.browser) throw error;
+      // Daemon, archive and filesystem messages may contain guest paths.
+      const code = (error as NodeJS.ErrnoException)?.code;
+      const category = ['EACCES', 'ENOSPC', 'EPIPE', 'ETIMEDOUT'].includes(code ?? '')
+        ? code : 'export-failed';
+      Logger.error(`Browser capture category=${category}`, 'DockerCapture');
+      throw Error(`Browser capture failed (${category})`);
     } finally {
       if (temporary)
         await docker
