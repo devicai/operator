@@ -155,8 +155,47 @@ export function validCaptureIsolation(info: Docker.ContainerInspectInfo, browser
 }
 
 export class DockerCapture {
-  private readonly indexes = new Map<string, Promise<Buffer>>();
+  private readonly indexes = new Map<string, Buffer>();
+  private tail: Promise<void> = Promise.resolve();
+
   constructor(private readonly docker: Docker) {}
+
+  // One export at a time per runtime. A queued capture still commits the live
+  // container immediately, preserving the requested point in time.
+  private exclusive<T>(job: () => Promise<T>): Promise<T> {
+    const work = this.tail.then(job);
+    this.tail = work.then(() => undefined, () => undefined);
+    return work;
+  }
+
+  private filter(options: CaptureOptions): string {
+    const filters = captureFilters(options);
+    filters.prefixes.push(...MANIFEST_PRUNE_PATHS);
+    return JSON.stringify({ ...filters, browser: options.browser });
+  }
+
+  private index(id: string, filter: string): Promise<Buffer> {
+    return this.exclusive(async () => {
+      const key = id + ' ' + filter;
+      const cached = this.indexes.get(key);
+      if (cached) return cached;
+      const manifest = await processExport(this.docker, id, filter);
+      this.indexes.set(key, manifest);
+      if (this.indexes.size > 4)
+        this.indexes.delete(this.indexes.keys().next().value!);
+      return manifest;
+    });
+  }
+
+  async warmBrowser(image: string, options: Pick<CaptureOptions, 'cleanup' | 'extra'>) {
+    // Inspect only an existing image. Never pull, start a guest or read a session.
+    const base = await this.docker.getImage(image).inspect();
+    if (!base.RootFS?.Layers?.length || Object.keys(base.Config.Volumes ?? {}).length)
+      throw Error('Unsupported browser base');
+    const filter = this.filter(captureOptions.parse({ ...options, browser: true, codec: 'gzip' }));
+    await this.index(base.Id, filter);
+  }
+
   async capture(
     source: CaptureSource,
     opt: CaptureOptions,
@@ -164,9 +203,7 @@ export class DockerCapture {
     attempt?: CaptureAttempt,
   ): Promise<CaptureReport> {
     const options = captureOptions.parse(opt);
-    const filters = captureFilters(options);
-    filters.prefixes.push(...MANIFEST_PRUNE_PATHS);
-    const filter = JSON.stringify({ ...filters, browser: options.browser });
+    const filter = this.filter(options);
     const docker = this.docker;
     let temporary: string | undefined;
     try {
@@ -209,40 +246,32 @@ export class DockerCapture {
         [base, image].some((i) => Object.keys(i.Config.Volumes ?? {}).length)
       )
         throw Error('Unknown base or unsupported volume');
-      const key = base.Id + ' ' + filter;
-      let index = this.indexes.get(key);
-      if (!index) {
-        index = processExport(docker, base.Id, filter);
-        this.indexes.set(key, index);
-        index.catch(() => {
-          if (this.indexes.get(key) === index) this.indexes.delete(key);
-        });
-        if (this.indexes.size > 4)
-          this.indexes.delete(this.indexes.keys().next().value!);
-      }
-      const manifest = await index;
-      const destStream =
-        typeof dest === 'string'
-          ? createWriteStream(dest, { flags: 'wx', mode: 0o600 })
-          : dest;
-      // The stopped export container is prepared before the pipeline is wired.
-      destStream.on('error', () => {});
-      try {
-        const data = await processExport(
-          docker,
-          sourceId,
-          filter,
-          manifest,
-          destStream,
-          options,
-          attempt,
-        );
-        const report = captureReport.parse(JSON.parse(data.toString()));
-        if (options.browser && !report.browser) throw Error('Unsupported browser helper');
-        return report;
-      } finally {
-        destStream.destroy();
-      }
+      const manifest = await this.index(base.Id, filter);
+      // Await inside the try so the temporary image survives queued work.
+      return await this.exclusive(async () => {
+        const destStream =
+          typeof dest === 'string'
+            ? createWriteStream(dest, { flags: 'wx', mode: 0o600 })
+            : dest;
+        // The stopped export container is prepared before the pipeline is wired.
+        destStream.on('error', () => {});
+        try {
+          const data = await processExport(
+            docker,
+            sourceId,
+            filter,
+            manifest,
+            destStream,
+            options,
+            attempt,
+          );
+          const report = captureReport.parse(JSON.parse(data.toString()));
+          if (options.browser && !report.browser) throw Error('Unsupported browser helper');
+          return report;
+        } finally {
+          destStream.destroy();
+        }
+      });
     } catch (error) {
       if (!options.browser) throw error;
       // Daemon, archive and filesystem messages may contain guest paths.
